@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.14.0
+
+- Exclude one session model from writing afterwords and let a configurable fallback model write them instead: set both with `s` in `/pi-afterword` or `/pi-afterword settings`. Notes written by the fallback say so in the list, details and save messages; without a usable fallback no note is saved.
+
 ## 0.13.0
 
 - Remember which notes have been reviewed: `/pi-afterword` shows the reviewed marker and the number of newer notes, labels reviewed notes, and `r` sets the marker to any note ID or back to 0.

@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { chmodSync, closeSync, mkdirSync, openSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { getCurrentSystemMessage, type Message, type SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { convertToLlm, DynamicBorder, ExtensionSelectorComponent, getAgentDir, keyHint, rawKeyHint, serializeConversation, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Container, ScrollView, Spacer, Text } from "@earendil-works/pi-tui";
+import { convertToLlm, DynamicBorder, ExtensionSelectorComponent, getAgentDir, getSelectListTheme, getSettingsListTheme, keyHint, rawKeyHint, serializeConversation, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Container, fuzzyFilter, Input, ScrollView, SelectList, SettingsList, Spacer, Text, type Component, type SettingItem } from "@earendil-works/pi-tui";
 
 const MIN_AGENT_TURNS = 10;
 const DEADLINE_MS = 20_000;
@@ -43,6 +43,13 @@ class Failure extends Error {
 }
 const detail = (error: unknown) => String(error instanceof Error ? error.message : error).slice(0, 200);
 
+const modelKey = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
+const NO_MODEL = "none";
+// A virtual model routes each request to a physical one, possibly the excluded model.
+const isPhysical = (model: { api?: string }) => model.api !== "pi-virtual";
+const SETTINGS = ["excluded_model", "fallback_model"] as const;
+type Settings = Partial<Record<typeof SETTINGS[number], string>>;
+
 type Completion = { taskId: number; signal: AbortSignal; waitUntil: (work: Promise<unknown>) => void };
 
 async function database() {
@@ -70,13 +77,23 @@ async function database() {
 				note TEXT NOT NULL,
 				UNIQUE (session_id, context_hash)
 			);
-			CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value INTEGER NOT NULL)`);
+			CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+			CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
 		const columns = new Set(db.prepare("PRAGMA table_info(afterwords)").all().map((column) => column.name));
-		for (const [name, type] of [["thinking_level", "TEXT"], ["cost", "REAL"]]) {
+		for (const [name, type] of [["thinking_level", "TEXT"], ["cost", "REAL"], ["fallback_for", "TEXT"]]) {
 			if (!columns.has(name)) db.exec(`ALTER TABLE afterwords ADD COLUMN ${name} ${type}`);
 		}
 		return db;
 	} catch (error) { db.close(); throw error; }
+}
+
+function readSettings(db: Awaited<ReturnType<typeof database>>): Settings {
+	const settings: Settings = {};
+	for (const row of db.prepare("SELECT key, value FROM settings WHERE typeof(value) = 'text'").all()) {
+		const key = SETTINGS.find((name) => name === row.key);
+		if (key) settings[key] = String(row.value);
+	}
+	return settings;
 }
 
 /** Pi's own request conversion when images are blocked: each run of images becomes one placeholder. */
@@ -113,7 +130,7 @@ function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, forcedPrompt: string 
 	};
 }
 
-async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeof snapshot>>, reason: Reason, taskId: number | undefined, signal: AbortSignal, deadline: number, attempts: Attempt[], onGenerating: () => void): Promise<string | undefined> {
+async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeof snapshot>>, reason: Reason, taskId: number | undefined, signal: AbortSignal, deadline: number, attempts: Attempt[], onGenerating: (fallback?: string) => void): Promise<string | undefined> {
 	const check = () => {
 		signal.throwIfAborted();
 		if (performance.now() >= deadline) throw new Failure("timed out");
@@ -125,12 +142,23 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	check();
 	const { history, hash, sessionId, cwd, model, thinkingLevel, thinkingBudgets, busy } = state;
 	if (!model) throw new Failure("no session model");
-	if (await storage(async () => {
+	const settings = await storage(async () => {
 		const db = await database();
-		try { return db.prepare("SELECT id FROM afterwords WHERE session_id = ? AND context_hash = ?").get(sessionId, hash); }
+		try { return db.prepare("SELECT id FROM afterwords WHERE session_id = ? AND context_hash = ?").get(sessionId, hash) ? undefined : readSettings(db); }
 		finally { db.close(); }
-	})) return;
-	// Repeat the session's own request plus one question, so providers can reuse its prompt cache.
+	});
+	if (!settings) return;
+	// An excluded session model never writes its own note: without a usable fallback, none is saved.
+	let writer = model;
+	let fallbackFor: string | null = null;
+	if (settings.excluded_model === modelKey(model)) {
+		const fallback = settings.fallback_model === modelKey(model) ? undefined : ctx.modelRegistry.getAll().find((candidate) => isPhysical(candidate) && modelKey(candidate) === settings.fallback_model);
+		if (!fallback || !ctx.modelRegistry.hasConfiguredAuth(fallback)) throw new Failure("fallback model unavailable");
+		writer = fallback;
+		fallbackFor = modelKey(model);
+	}
+	// Repeat the session's own request plus one question, so providers can reuse its prompt cache
+	// (a fallback model cannot).
 	// The request never enters the session. Continuation state and Codex's per-session WebSocket
 	// (SSE still sends the session's cache key) stay with the real conversation.
 	let messages: Message[] = [...history, { role: "user", content: INSTRUCTION, timestamp: Date.now() }];
@@ -141,13 +169,13 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 		// A request with the session's ID can replace a running turn's request (Claude Code bridge).
 		// Checked before each request: nothing awaits between this and sending it.
 		if (busy || !ctx.isIdle()) throw new Failure("agent busy");
-		if (!attempts.length) onGenerating();
+		if (!attempts.length) onGenerating(fallbackFor === null ? undefined : modelKey(writer));
 		const attempt: Attempt = { started: performance.now() };
 		attempts.push(attempt);
 		// A shortening request carries the note, which a provider error may echo: keep its detail out of the log.
 		const safe = (text?: string) => attempts.length === 1 ? text?.slice(0, 200) : undefined;
 		try {
-			result = await ctx.modelRegistry.streamSimple(model, { messages }, { ...options, signal }).result();
+			result = await ctx.modelRegistry.streamSimple(writer, { messages }, { ...options, signal }).result();
 		} catch (error) {
 			throw signal.aborted ? error : new Failure("model error", safe(detail(error)));
 		} finally { attempt.ms = Math.round(performance.now() - attempt.started); }
@@ -172,8 +200,8 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 		try {
 			db.exec("BEGIN IMMEDIATE"); // Never wait for locks during shutdown.
 			check();
-			const inserted = db.prepare("INSERT OR IGNORE INTO afterwords (session_id, context_hash, task_id, reason, cwd, model, thinking_level, cost, created_at, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-				.run(sessionId, hash, taskId ?? null, reason, cwd, `${author.provider ?? model.provider}/${author.responseModel ?? author.model ?? model.id}`, thinkingLevel, totalCost(attempts), new Date().toISOString(), note);
+			const inserted = db.prepare("INSERT OR IGNORE INTO afterwords (session_id, context_hash, task_id, reason, cwd, model, fallback_for, thinking_level, cost, created_at, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+				.run(sessionId, hash, taskId ?? null, reason, cwd, `${author.provider ?? writer.provider}/${author.responseModel ?? author.model ?? writer.id}`, fallbackFor, thinkingLevel, totalCost(attempts), new Date().toISOString(), note);
 			check();
 			db.exec("COMMIT");
 			return inserted.changes ? note : undefined;
@@ -184,21 +212,114 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	});
 }
 
+/** Pi's settings submenu: a titled, type-to-filter select list. */
+function modelPicker(theme: Theme, keybindings: Keybindings, title: string, description: string, options: string[], current: string, onSelect: (value: string) => void, onCancel: () => void): Component {
+	const search = new Input();
+	let list: SelectList;
+	const filter = (preselect?: string) => {
+		const values = search.getValue() ? fuzzyFilter(options, search.getValue(), (option) => option) : options;
+		list = new SelectList(values.map((value) => ({ value, label: value })), Math.min(values.length, 10), getSelectListTheme());
+		if (preselect !== undefined && values.includes(preselect)) list.setSelectedIndex(values.indexOf(preselect));
+		list.onSelect = (item) => onSelect(item.value);
+		list.onCancel = onCancel;
+	};
+	filter(current);
+	search.onSubmit = () => list.handleInput("\r");
+	const container = new Container();
+	container.addChild(new Text(theme.bold(theme.fg("accent", title)), 0, 0));
+	container.addChild(new Spacer(1));
+	container.addChild(new Text(theme.fg("muted", description), 0, 0));
+	container.addChild(new Spacer(1));
+	container.addChild(search);
+	container.addChild(new Spacer(1));
+	container.addChild({ render: (width: number) => list.render(width), invalidate: () => list.invalidate(), handleMouse: (event) => list.handleMouse?.(event) } as Component);
+	container.addChild(new Spacer(1));
+	container.addChild(new Text(theme.fg("dim", "  Type to filter · Enter to select · Esc to go back"), 0, 0));
+	// The container itself, so Pi's mouse routing reaches the list.
+	return Object.assign(container, {
+		handleInput(data: string) {
+			if (["up", "down", "pageUp", "pageDown", "confirm", "cancel"].some((name) => keybindings.matches(data, `tui.select.${name}` as Parameters<Keybindings["matches"]>[1]))) list.handleInput(data);
+			else {
+				search.handleInput(data);
+				filter();
+			}
+		},
+	});
+}
+type Custom = Parameters<Parameters<ExtensionContext["ui"]["custom"]>[0]>;
+type Theme = Custom[1];
+type Keybindings = Custom[2];
+
+async function configure(ctx: ExtensionContext): Promise<void> {
+	let settings: Settings;
+	try {
+		const db = await database();
+		try { settings = readSettings(db); }
+		finally { db.close(); }
+	} catch {
+		ctx.ui.notify("Afterword settings could not be read.", "error");
+		return;
+	}
+	const available = ctx.modelRegistry.getAvailable();
+	const virtual = new Set(available.filter((model) => !isPhysical(model)).map(modelKey));
+	const models = { excluded_model: available, fallback_model: available.filter(isPhysical) };
+	await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
+		const item = (id: typeof SETTINGS[number], other: typeof SETTINGS[number], label: string, description: string): SettingItem => ({
+			id, label, description, currentValue: settings[id] ?? NO_MODEL,
+			// A model cannot be its own fallback. A saved model that is no longer available stays selectable.
+			submenu: (current, close) => modelPicker(theme, keybindings, label, description,
+				[NO_MODEL, ...new Set([...(settings[id] && !(id === "fallback_model" && virtual.has(settings[id])) ? [settings[id]] : []), ...models[id].map(modelKey).sort()])].filter((model) => model === NO_MODEL || model !== settings[other]), current, close, () => close()),
+		});
+		const list = new SettingsList([
+			item("excluded_model", "fallback_model", "Excluded model", "Sessions on this model do not write their own afterword"),
+			item("fallback_model", "excluded_model", "Fallback model", "Writes the afterword instead: it receives the whole session, without the prompt cache"),
+		], 10, getSettingsListTheme(), (id, value) => {
+			const key = id as typeof SETTINGS[number];
+			const previous = settings[key];
+			database().then((db) => {
+				try {
+					if (value === NO_MODEL) db.prepare("DELETE FROM settings WHERE key = ?").run(key);
+					else db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(key, value);
+				} finally { db.close(); }
+			}).catch(() => {
+				settings[key] = previous;
+				list.updateValue(key, previous ?? NO_MODEL);
+				ctx.ui.notify("Afterword setting could not be saved.", "error");
+				tui.requestRender();
+			});
+			if (value === NO_MODEL) delete settings[key];
+			else settings[key] = value;
+		}, () => done());
+		const container = new Container();
+		container.addChild(new DynamicBorder());
+		container.addChild(list);
+		container.addChild(new DynamicBorder());
+		return Object.assign(container, {
+			capturesViewportInput: list.capturesViewportInput,
+			handleInput(data: string) {
+				list.handleInput(data);
+				tui.requestRender();
+			},
+		});
+	});
+}
+
 export default function (pi: ExtensionAPI): void {
 	if (process.env.PI_DELEGATE_CHILD === "1" || process.env.PI_REVIEW_WRAPPER_ACTIVE === "1") return;
 	pi.registerCommand("pi-afterword", {
-		description: "Browse saved afterword messages",
-		handler: async (_args, ctx) => {
+		description: "Browse saved afterword messages; `settings` sets the excluded and fallback models",
+		handler: async (args, ctx) => {
 			if (ctx.mode !== "tui") {
 				ctx.ui.notify("/pi-afterword requires interactive mode.", "error");
 				return;
 			}
+			if (args.trim() === "settings") return configure(ctx);
 			let notes;
 			let reviewed = 0; // Notes up to this ID have been reviewed; 0 means none.
 			try {
 				const db = await database();
 				try {
-					notes = db.prepare("SELECT id, note, created_at, cwd, reason, task_id, model, thinking_level, cost FROM afterwords ORDER BY created_at DESC, id DESC").all();
+					notes = db.prepare("SELECT id, note, created_at, cwd, reason, task_id, model, fallback_for, thinking_level, cost FROM afterwords ORDER BY created_at DESC, id DESC").all();
 					// A hand-edited marker may be text or exceed Number's range, which node:sqlite refuses to read.
 					const marker = db.prepare("SELECT MIN(value, ?) AS value FROM state WHERE key = 'reviewed_through' AND typeof(value) = 'integer'").get(Number.MAX_SAFE_INTEGER)?.value;
 					if (typeof marker === "number" && Number.isSafeInteger(marker) && marker > 0) reviewed = marker;
@@ -208,14 +329,14 @@ export default function (pi: ExtensionAPI): void {
 				return;
 			}
 			if (!notes.length) {
-				ctx.ui.notify("No saved afterwords yet.", "info");
+				ctx.ui.notify("No saved afterwords yet. Settings: /pi-afterword settings", "info");
 				return;
 			}
 			let selected = 0;
 			let listTop = 0;
 			let markerChanged = false; // Labels may rewrap, so the saved scroll offset no longer fits.
 			while (true) {
-				const index = await ctx.ui.custom<number | "reviewed" | undefined>((tui, theme, keybindings, done) => {
+				const index = await ctx.ui.custom<number | "reviewed" | "settings" | undefined>((tui, theme, keybindings, done) => {
 					const scroll = new ScrollView(new Text(), { scrollbar: "hidden" });
 					let starts: number[] = [];
 					let previousWidth: number | undefined;
@@ -238,7 +359,7 @@ export default function (pi: ExtensionAPI): void {
 								if (spaced) footer.addChild(new Spacer(1));
 								footer.addChild(new Text(rawKeyHint("↑↓", "navigate") + "  " +
 									keyHint("tui.select.pageUp", "up") + "  " + keyHint("tui.select.pageDown", "down") + "  " +
-									keyHint("tui.select.confirm", "details") + "  " + rawKeyHint("r", "reviewed") + "  " + keyHint("tui.select.cancel", "close"), 1, 0));
+									keyHint("tui.select.confirm", "details") + "  " + rawKeyHint("r", "reviewed") + "  " + rawKeyHint("s", "settings") + "  " + keyHint("tui.select.cancel", "close"), 1, 0));
 								if (spaced) footer.addChild(new Spacer(1));
 								footer.addChild(border());
 								return footer.render(width);
@@ -255,7 +376,7 @@ export default function (pi: ExtensionAPI): void {
 							for (const [i, row] of notes.entries()) {
 								starts.push(lines.length);
 								const active = i === selected;
-								const label = theme.fg(active ? "accent" : "muted", `#${row.id} · ${String(row.created_at).slice(0, 16).replace("T", " ")} · ${row.model} · thinking: ${row.thinking_level ?? "unknown"} · cost: ${formatCost(row.cost)}${Number(row.id) > reviewed ? "" : " · reviewed"}`);
+								const label = theme.fg(active ? "accent" : "muted", `#${row.id} · ${String(row.created_at).slice(0, 16).replace("T", " ")} · ${row.model}${row.fallback_for ? ` (fallback for ${row.fallback_for})` : ""} · thinking: ${row.thinking_level ?? "unknown"} · cost: ${formatCost(row.cost)}${Number(row.id) > reviewed ? "" : " · reviewed"}`);
 								const text = new Text(`${label}\n${theme.fg(active ? "accent" : "text", String(row.note))}`, 0, 0);
 								for (const [j, line] of text.render(width - indent).entries()) {
 									const prefix = active && j === 0 && indent === 3 ? theme.fg("accent", " → ") : " ".repeat(indent);
@@ -292,13 +413,17 @@ export default function (pi: ExtensionAPI): void {
 							} else if (keybindings.matches(data, "tui.select.pageUp") || keybindings.matches(data, "tui.select.pageDown")) {
 								scroll.scrollBy((keybindings.matches(data, "tui.select.pageUp") ? -1 : 1) * scroll.viewportHeight);
 								selected = Math.max(0, starts.findLastIndex((start, i) => i < notes.length && start <= scroll.scrollTop));
-							}
+							} else if (data === "s") { done("settings"); return; } // After navigation: `s` may be bound to it.
 							listTop = scroll.scrollTop;
 							tui.requestRender();
 						},
 					};
 				});
 				if (index === undefined) return;
+				if (index === "settings") {
+					await configure(ctx);
+					continue;
+				}
 				if (index === "reviewed") {
 					const answer = (await ctx.ui.input(`Reviewed through note ID (now ${reviewed}, selected ${notes[selected].id}; 0 starts fresh)`))?.trim();
 					if (!answer) continue;
@@ -321,7 +446,7 @@ export default function (pi: ExtensionAPI): void {
 				}
 				const row = notes[index];
 				await ctx.ui.custom<void>((tui, _theme, keybindings, done) => {
-					const text = new Text(`${row.note}\n\n${row.created_at} · ${row.model} · thinking: ${row.thinking_level ?? "unknown"} · cost: ${formatCost(row.cost)}\n${row.reason}${row.task_id === null ? "" : ` · task ${row.task_id}`}\n${row.cwd}`, 0, 0);
+					const text = new Text(`${row.note}\n\n${row.created_at} · ${row.model}${row.fallback_for ? ` (fallback for ${row.fallback_for})` : ""} · thinking: ${row.thinking_level ?? "unknown"} · cost: ${formatCost(row.cost)}\n${row.reason}${row.task_id === null ? "" : ` · task ${row.task_id}`}\n${row.cwd}`, 0, 0);
 					const scroll = new ScrollView(text, { scrollbar: "hidden" });
 					return {
 						capturesViewportInput: true,
@@ -394,6 +519,7 @@ export default function (pi: ExtensionAPI): void {
 			else ctx.ui.notify(message, "info");
 		};
 		const attempts: Attempt[] = [];
+		let fallback: string | undefined;
 		// Session-file diagnostics only: custom entries never reach the model or the conversation hash.
 		let logged = false;
 		const log = (outcome: string, failure?: Failure) => {
@@ -401,18 +527,21 @@ export default function (pi: ExtensionAPI): void {
 			logged = true;
 			try {
 				pi.appendEntry("pi-afterword", {
-					outcome, trigger: reason, taskId, model: state.model && `${state.model.provider}/${state.model.id}`,
+					outcome, trigger: reason, taskId, model: state.model && modelKey(state.model), fallback,
 					ms: Math.round(performance.now() - deadline + DEADLINE_MS), failure: failure?.category, detail: failure?.detail,
 					// An interrupted request is still pending: report its elapsed time so far.
 					attempts: attempts.map(({ started, ms, ...rest }) => ({ ms: ms ?? Math.round(performance.now() - started), ...rest })),
 				});
 			} catch { /* The session may already be closed or replaced. */ }
 		};
-		const work = Promise.race([record(ctx, state, reason, taskId, signal, deadline, attempts, () => notify("Generating afterword…")), interrupted])
+		const work = Promise.race([record(ctx, state, reason, taskId, signal, deadline, attempts, (model) => {
+			fallback = model;
+			notify(model ? `Generating afterword with fallback model ${model}…` : "Generating afterword…");
+		}), interrupted])
 			.then((note) => {
 				if (attempts.length) log(note ? "saved" : "duplicate");
 				if (!note) return;
-				const message = `Afterword saved (cost ${formatCost(totalCost(attempts))}):\n${note}`;
+				const message = `Afterword saved (${fallback ? `fallback model ${fallback}, ` : ""}cost ${formatCost(totalCost(attempts))}):\n${note}`;
 				if (shuttingDown === "new" || source?.reason === "new") {
 					const file = ctx.sessionManager.getSessionFile();
 					const notices = newSessionNotices.get(file) ?? [];
