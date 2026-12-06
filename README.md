@@ -34,7 +34,8 @@ At interactive startup, `Afterwords: N` shows the saved-note count without addin
 model context. `/pi-afterword` opens the list, newest first; notes themselves are never edited. Arrows select,
 Page Up/Down scroll, Enter shows details, and Escape returns or closes. Browsing
 makes no model requests and does not inject notes into the conversation. Each note's
-header shows its generating model, the session's thinking level and Pi's cost
+header shows its generating model (with `fallback for <session model>` when a
+[fallback model](#fallback-model) wrote it), the session's thinking level and Pi's cost
 estimate for all requests behind the note. Older notes without a saved thinking
 level or cost show `unknown`; notes from before 0.11.0 show the level of their
 separate generation request.
@@ -77,6 +78,24 @@ terminal failure may prevent saving. Provider and database failures are not
 retried; synchronous filesystem calls cannot be preempted by JavaScript timers.
 Requests may incur provider charges outside Pi's main-turn usage totals.
 
+### Fallback model
+
+One session model can be excluded from writing afterwords. Press `s` in the list,
+or run `/pi-afterword settings`, and pick an **Excluded model** and a **Fallback
+model** from the models Pi has credentials for; `none` clears either. Both are
+stored in the database's `settings` table and apply to all sessions.
+
+When the session's model is the excluded one (exact `provider/id`), the fallback
+model answers the same request instead. Pi shows `Generating afterword with
+fallback model …`, and the saved note, its list entry and the session-file
+diagnostics name the fallback. If no fallback is set, or it has no credentials or
+fails, no note is saved (`fallback model unavailable` or `model error`): the
+excluded model is never used.
+
+The fallback receives the **whole session context** at its own provider, cannot
+reuse the session's prompt cache and therefore pays for the full input. Pi lowers
+the thinking level to what the fallback supports.
+
 ### Reviewed marker
 
 The database remembers the highest note ID already reviewed, so a later review can
@@ -99,7 +118,7 @@ Databases from before 0.13.0 gain the table on the next save or `/pi-afterword`.
 
 A failed save names its category, such as `note too long`, `timed out`,
 `model error` or `database error`. Each generation also appends a `pi-afterword`
-custom entry to the session file: outcome, trigger, task ID, model, total duration,
+custom entry to the session file: outcome, trigger, task ID, session model, fallback model if used, total duration,
 per-request duration, stop reason, word count and token usage with Pi's cost
 estimate (including cache reads and writes), plus the failure category and up
 to 200 characters of the database error or of a provider error on the first
@@ -118,11 +137,11 @@ service or runtime dependency is required. The directory and database use
 owner-only permissions. Stop Pi sessions before backing up or moving the database.
 
 The database is **local and unencrypted**. Notes and metadata (session ID,
-conversation hash, project directory, model, thinking level, cost estimate, timestamp, trigger
+conversation hash, project directory, model, excluded session model, thinking level, cost estimate, timestamp, trigger
 and optional task ID) can contain sensitive project information despite the no-secrets instruction.
 Session-file diagnostics can contain provider or database error text.
 Generation sends the session's full context to its model provider again, as a
-normal turn would.
+normal turn would; with a fallback model, to that model's provider instead.
 
 ## Development
 

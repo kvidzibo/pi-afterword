@@ -260,7 +260,7 @@ test("legacy databases retain saved models and unknown thinking levels across re
 		await command.handler("", ctx);
 		await command.handler("", ctx);
 		assert.partialDeepStrictEqual(db.prepare("SELECT thinking_level, cost FROM afterwords").get(), { thinking_level: null, cost: null });
-		const { thinking_level, cost, ...saved } = db.prepare("SELECT * FROM afterwords").get()!;
+		const { thinking_level, cost, fallback_for, ...saved } = db.prepare("SELECT * FROM afterwords").get()!;
 		assert.deepEqual(saved, { ...original });
 	} finally {
 		db.close();
@@ -663,6 +663,111 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		assert.equal(listeners.size, 0, "Noninteractive sessions never request notes");
 	} finally {
 		t.mock.timers.reset();
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		rmSync(temp, { recursive: true, force: true });
+	}
+});
+
+test("an excluded session model leaves the note to the configured fallback, or to nobody", async (t) => {
+	const temp = mkdtempSync("/tmp/pi-afterword-fallback-test-");
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = temp;
+	const terminal: string[] = [];
+	const errors: string[] = [];
+	t.mock.method(console, "log", (message: string) => terminal.push(message));
+	t.mock.method(console, "error", (message: string) => errors.push(message));
+	const handlers = new Map<string, Function>();
+	const logs: any[] = [];
+	let command: any;
+	afterword({
+		registerCommand: (_name: string, definition: any) => { command = definition; },
+		on: (event: string, handler: Function) => handlers.set(event, handler),
+		events: { on: () => () => {} },
+		appendEntry: (_type: string, data: any) => logs.push(data),
+		getThinkingLevel: () => "off",
+		getSettings: () => ({}),
+	});
+	const session = SessionManager.inMemory(temp);
+	const append = (text: string) => {
+		session.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+		session.appendMessage({ role: "assistant", content: [{ type: "text", text: `Verified ${text}` }], timestamp: Date.now(), stopReason: "stop" });
+	};
+	for (let i = 0; i < 10; i++) append(`step ${i}`);
+	const models = [{ provider: "test", id: "excluded" }, { provider: "other", id: "vendor/writer" }, { provider: "test", id: "spare" }];
+	let authenticated = true;
+	const writers: unknown[] = [];
+	const screens: string[] = [];
+	let keys: string[] = [];
+	const ctx: any = {
+		mode: "tui", hasUI: true, cwd: temp, sessionManager: session, isIdle: () => true, model: models[0],
+		modelRegistry: {
+			getAll: () => models, getAvailable: () => models, hasConfiguredAuth: () => authenticated,
+			streamSimple(model: unknown) {
+				writers.push(model);
+				return { result: async () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Fallback models write the note." }], usage: { cost: { total: 0.01 } } }) };
+			},
+		},
+		ui: {
+			notify: (message: string) => assert.fail(message),
+			custom: async (factory: Function) => {
+				let closed = false;
+				const component = factory({ terminal: { rows: 40 }, requestRender: () => {} }, themeModule.theme, getKeybindings(), () => { closed = true; });
+				for (const key of keys) {
+					screens.push(component.render(100).map(stripVTControlCharacters).join("\n"));
+					component.handleInput(key);
+				}
+				assert.ok(closed, "The view closes");
+			},
+		},
+	};
+	const quit = async () => {
+		await handlers.get("session_start")!({ type: "session_start", reason: "reload" }, ctx);
+		await handlers.get("session_shutdown")!({ type: "session_shutdown", reason: "quit" }, ctx);
+	};
+	const db = () => new DatabaseSync(join(temp, "afterword", "afterword.db"));
+	const query = (sql: string) => { const handle = db(); try { return handle.prepare(sql).all(); } finally { handle.close(); } };
+	try {
+		// Excluded: filter to the one match. Fallback: the excluded model is not offered, so the first model is the writer.
+		keys = ["\r", ..."excl", "\r", "\x1b[B", "\r", "\x1b[B", "\r", "\x1b"];
+		await command.handler(" settings ", ctx);
+		await nextTick();
+		assert.match(screens[0], /Excluded model\s+none/);
+		assert.match(screens[1], /Type to filter/);
+		assert.match(screens[5], /test\/excluded/);
+		assert.doesNotMatch(screens[5], /test\/spare|vendor\/writer/);
+		assert.match(screens[8], /other\/vendor\/writer/);
+		assert.doesNotMatch(screens[8].split("Fallback model").at(-1)!, /test\/excluded/);
+		assert.deepEqual(query("SELECT key, value FROM settings ORDER BY key").map((row) => ({ ...row })),
+			[{ key: "excluded_model", value: "test/excluded" }, { key: "fallback_model", value: "other/vendor/writer" }]);
+
+		await quit();
+		assert.deepEqual(writers, [models[1]]);
+		assert.deepEqual(terminal.splice(0), ["Generating afterword with fallback model other/vendor/writer…",
+			"Afterword saved (fallback model other/vendor/writer, cost $0.0100):\nFallback models write the note."]);
+		assert.partialDeepStrictEqual(query("SELECT model, fallback_for FROM afterwords")[0], { model: "other/vendor/writer", fallback_for: "test/excluded" });
+		assert.partialDeepStrictEqual(logs.at(-1), { outcome: "saved", model: "test/excluded", fallback: "other/vendor/writer" });
+
+		keys = ["\r", "\x1b", "\x1b"];
+		await command.handler("", ctx);
+		assert.match(screens.at(-3)!, /#1 · .* · other\/vendor\/writer \(fallback for test\/excluded\) · thinking: off/);
+		assert.match(screens.at(-3)!, /s settings/);
+		assert.match(screens.at(-2)!, /other\/vendor\/writer \(fallback for test\/excluded\)/);
+
+		// The excluded model never writes, even when its fallback cannot.
+		append("more");
+		authenticated = false;
+		await quit();
+		assert.equal(writers.length, 1);
+		assert.deepEqual(errors, ["pi-afterword: note was not saved (fallback model unavailable)."]);
+		assert.partialDeepStrictEqual(logs.at(-1), { outcome: "failed", failure: "fallback model unavailable", attempts: [] });
+
+		// Other session models keep writing their own notes.
+		ctx.model = models[2];
+		await quit();
+		assert.deepEqual(writers, [models[1], models[2]]);
+		assert.partialDeepStrictEqual(query("SELECT model, fallback_for FROM afterwords ORDER BY id")[1], { model: "test/spare", fallback_for: null });
+	} finally {
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previous;
 		rmSync(temp, { recursive: true, force: true });
