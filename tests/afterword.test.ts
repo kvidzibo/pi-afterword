@@ -694,13 +694,14 @@ test("an excluded session model leaves the note to the configured fallback, or t
 		session.appendMessage({ role: "assistant", content: [{ type: "text", text: `Verified ${text}` }], timestamp: Date.now(), stopReason: "stop" });
 	};
 	for (let i = 0; i < 10; i++) append(`step ${i}`);
-	const models = [{ provider: "test", id: "excluded" }, { provider: "other", id: "vendor/writer" }, { provider: "test", id: "spare" }];
+	const models: any[] = [{ provider: "test", id: "excluded" }, { provider: "auto", id: "router", api: "pi-virtual" }, { provider: "other", id: "vendor/writer" }, { provider: "test", id: "spare" }];
+	const [excluded, router, writer, spare] = models;
 	let authenticated = true;
 	const writers: unknown[] = [];
 	const screens: string[] = [];
 	let keys: string[] = [];
 	const ctx: any = {
-		mode: "tui", hasUI: true, cwd: temp, sessionManager: session, isIdle: () => true, model: models[0],
+		mode: "tui", hasUI: true, cwd: temp, sessionManager: session, isIdle: () => true, model: excluded,
 		modelRegistry: {
 			getAll: () => models, getAvailable: () => models, hasConfiguredAuth: () => authenticated,
 			streamSimple(model: unknown) {
@@ -737,12 +738,12 @@ test("an excluded session model leaves the note to the configured fallback, or t
 		assert.match(screens[5], /test\/excluded/);
 		assert.doesNotMatch(screens[5], /test\/spare|vendor\/writer/);
 		assert.match(screens[8], /other\/vendor\/writer/);
-		assert.doesNotMatch(screens[8].split("Fallback model").at(-1)!, /test\/excluded/);
+		assert.doesNotMatch(screens[8].split("Fallback model").at(-1)!, /test\/excluded|auto\/router/);
 		assert.deepEqual(query("SELECT key, value FROM settings ORDER BY key").map((row) => ({ ...row })),
 			[{ key: "excluded_model", value: "test/excluded" }, { key: "fallback_model", value: "other/vendor/writer" }]);
 
 		await quit();
-		assert.deepEqual(writers, [models[1]]);
+		assert.deepEqual(writers, [writer]);
 		assert.deepEqual(terminal.splice(0), ["Generating afterword with fallback model other/vendor/writer…",
 			"Afterword saved (fallback model other/vendor/writer, cost $0.0100):\nFallback models write the note."]);
 		assert.partialDeepStrictEqual(query("SELECT model, fallback_for FROM afterwords")[0], { model: "other/vendor/writer", fallback_for: "test/excluded" });
@@ -762,10 +763,19 @@ test("an excluded session model leaves the note to the configured fallback, or t
 		assert.deepEqual(errors, ["pi-afterword: note was not saved (fallback model unavailable)."]);
 		assert.partialDeepStrictEqual(logs.at(-1), { outcome: "failed", failure: "fallback model unavailable", attempts: [] });
 
-		// Other session models keep writing their own notes.
-		ctx.model = models[2];
+		// A virtual model could route the request back to the excluded model.
+		authenticated = true;
+		const handle = db();
+		try { handle.prepare("UPDATE settings SET value = 'auto/router' WHERE key = 'fallback_model'").run(); } finally { handle.close(); }
 		await quit();
-		assert.deepEqual(writers, [models[1], models[2]]);
+		assert.equal(writers.length, 1);
+		assert.equal(errors.length, 2);
+		assert.ok(router);
+
+		// Other session models keep writing their own notes.
+		ctx.model = spare;
+		await quit();
+		assert.deepEqual(writers, [writer, spare]);
 		assert.partialDeepStrictEqual(query("SELECT model, fallback_for FROM afterwords ORDER BY id")[1], { model: "test/spare", fallback_for: null });
 	} finally {
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;

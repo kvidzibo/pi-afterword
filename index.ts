@@ -45,6 +45,8 @@ const detail = (error: unknown) => String(error instanceof Error ? error.message
 
 const modelKey = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
 const NO_MODEL = "none";
+// A virtual model routes each request to a physical one, possibly the excluded model.
+const isPhysical = (model: { api?: string }) => model.api !== "pi-virtual";
 const SETTINGS = ["excluded_model", "fallback_model"] as const;
 type Settings = Partial<Record<typeof SETTINGS[number], string>>;
 
@@ -150,7 +152,7 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	let writer = model;
 	let fallbackFor: string | null = null;
 	if (settings.excluded_model === modelKey(model)) {
-		const fallback = settings.fallback_model === modelKey(model) ? undefined : ctx.modelRegistry.getAll().find((candidate) => modelKey(candidate) === settings.fallback_model);
+		const fallback = settings.fallback_model === modelKey(model) ? undefined : ctx.modelRegistry.getAll().find((candidate) => isPhysical(candidate) && modelKey(candidate) === settings.fallback_model);
 		if (!fallback || !ctx.modelRegistry.hasConfiguredAuth(fallback)) throw new Failure("fallback model unavailable");
 		writer = fallback;
 		fallbackFor = modelKey(model);
@@ -230,12 +232,11 @@ function modelPicker(theme: Theme, keybindings: Keybindings, title: string, desc
 	container.addChild(new Spacer(1));
 	container.addChild(search);
 	container.addChild(new Spacer(1));
-	container.addChild({ render: (width: number) => list.render(width), invalidate: () => list.invalidate() });
+	container.addChild({ render: (width: number) => list.render(width), invalidate: () => list.invalidate(), handleMouse: (event) => list.handleMouse?.(event) } as Component);
 	container.addChild(new Spacer(1));
 	container.addChild(new Text(theme.fg("dim", "  Type to filter · Enter to select · Esc to go back"), 0, 0));
-	return {
-		render: (width: number) => container.render(width),
-		invalidate: () => container.invalidate(),
+	// The container itself, so Pi's mouse routing reaches the list.
+	return Object.assign(container, {
 		handleInput(data: string) {
 			if (["up", "down", "pageUp", "pageDown", "confirm", "cancel"].some((name) => keybindings.matches(data, `tui.select.${name}` as Parameters<Keybindings["matches"]>[1]))) list.handleInput(data);
 			else {
@@ -243,7 +244,7 @@ function modelPicker(theme: Theme, keybindings: Keybindings, title: string, desc
 				filter();
 			}
 		},
-	};
+	});
 }
 type Custom = Parameters<Parameters<ExtensionContext["ui"]["custom"]>[0]>;
 type Theme = Custom[1];
@@ -259,7 +260,7 @@ async function configure(ctx: ExtensionContext): Promise<void> {
 		ctx.ui.notify("Afterword settings could not be read.", "error");
 		return;
 	}
-	const models = ctx.modelRegistry.getAvailable().map(modelKey).sort();
+	const models = ctx.modelRegistry.getAvailable().filter(isPhysical).map(modelKey).sort();
 	await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
 		const item = (id: typeof SETTINGS[number], other: typeof SETTINGS[number], label: string, description: string): SettingItem => ({
 			id, label, description, currentValue: settings[id] ?? NO_MODEL,
@@ -291,15 +292,13 @@ async function configure(ctx: ExtensionContext): Promise<void> {
 		container.addChild(new DynamicBorder());
 		container.addChild(list);
 		container.addChild(new DynamicBorder());
-		return {
+		return Object.assign(container, {
 			capturesViewportInput: list.capturesViewportInput,
-			render: (width: number) => container.render(width),
-			invalidate: () => container.invalidate(),
 			handleInput(data: string) {
 				list.handleInput(data);
 				tui.requestRender();
 			},
-		};
+		});
 	});
 }
 
@@ -403,7 +402,6 @@ export default function (pi: ExtensionAPI): void {
 							if (keybindings.matches(data, "tui.select.cancel")) { done(undefined); return; }
 							if (keybindings.matches(data, "tui.select.confirm")) { done(selected); return; }
 							if (data === "r") { done("reviewed"); return; }
-							if (data === "s") { done("settings"); return; }
 							if (keybindings.matches(data, "tui.select.up") || data === "k") {
 								selected = Math.max(0, selected - 1);
 								revealSelection = true;
@@ -413,7 +411,7 @@ export default function (pi: ExtensionAPI): void {
 							} else if (keybindings.matches(data, "tui.select.pageUp") || keybindings.matches(data, "tui.select.pageDown")) {
 								scroll.scrollBy((keybindings.matches(data, "tui.select.pageUp") ? -1 : 1) * scroll.viewportHeight);
 								selected = Math.max(0, starts.findLastIndex((start, i) => i < notes.length && start <= scroll.scrollTop));
-							}
+							} else if (data === "s") { done("settings"); return; } // After navigation: `s` may be bound to it.
 							listTop = scroll.scrollTop;
 							tui.requestRender();
 						},
