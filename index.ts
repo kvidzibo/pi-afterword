@@ -260,13 +260,14 @@ async function configure(ctx: ExtensionContext): Promise<void> {
 		ctx.ui.notify("Afterword settings could not be read.", "error");
 		return;
 	}
-	const models = ctx.modelRegistry.getAvailable().filter(isPhysical).map(modelKey).sort();
+	const available = ctx.modelRegistry.getAvailable();
+	const models = { excluded_model: available, fallback_model: available.filter(isPhysical) };
 	await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
 		const item = (id: typeof SETTINGS[number], other: typeof SETTINGS[number], label: string, description: string): SettingItem => ({
 			id, label, description, currentValue: settings[id] ?? NO_MODEL,
 			// A model cannot be its own fallback. A saved model that is no longer available stays selectable.
 			submenu: (current, close) => modelPicker(theme, keybindings, label, description,
-				[NO_MODEL, ...new Set([...(settings[id] ? [settings[id]] : []), ...models])].filter((model) => model === NO_MODEL || model !== settings[other]), current, close, () => close()),
+				[NO_MODEL, ...new Set([...(settings[id] ? [settings[id]] : []), ...models[id].map(modelKey).sort()])].filter((model) => model === NO_MODEL || model !== settings[other]), current, close, () => close()),
 		});
 		const list = new SettingsList([
 			item("excluded_model", "fallback_model", "Excluded model", "Sessions on this model do not write their own afterword"),

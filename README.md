@@ -82,8 +82,8 @@ Requests may incur provider charges outside Pi's main-turn usage totals.
 
 One session model can be excluded from writing afterwords. Press `s` in the list,
 or run `/pi-afterword settings`, and pick an **Excluded model** and a **Fallback
-model** from the models Pi has credentials for (virtual, routed models are not
-offered); `none` clears either. Both are
+model** from the models Pi has credentials for; `none` clears either. A virtual,
+routed model can be excluded but cannot be the fallback. Both are
 stored in the database's `settings` table and apply to all sessions.
 
 When the session's model is the excluded one (exact `provider/id`), the fallback
@@ -95,8 +95,9 @@ excluded model is never used.
 
 The fallback receives the **whole session context** at its own provider. It cannot
 reuse the excluded model's prompt cache, so expect to pay for the full input unless
-the fallback has cached the same session itself. Pi adjusts the thinking level to
-the nearest one the fallback supports.
+the fallback has cached the same session itself. The session's thinking level
+is requested; Pi maps it onto the levels the fallback supports, which can be higher
+or lower.
 
 ### Reviewed marker
 

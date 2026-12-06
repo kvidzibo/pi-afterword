@@ -713,12 +713,14 @@ test("an excluded session model leaves the note to the configured fallback, or t
 			notify: (message: string) => assert.fail(message),
 			custom: async (factory: Function) => {
 				let closed = false;
-				const component = factory({ terminal: { rows: 40 }, requestRender: () => {} }, themeModule.theme, getKeybindings(), () => { closed = true; });
-				for (const key of keys) {
+				let result: unknown;
+				const component = factory({ terminal: { rows: 40 }, requestRender: () => {} }, themeModule.theme, getKeybindings(), (value: unknown) => { closed = true; result = value; });
+				while (!closed) {
+					assert.ok(keys.length, "The view closes");
 					screens.push(component.render(100).map(stripVTControlCharacters).join("\n"));
-					component.handleInput(key);
+					component.handleInput(keys.shift());
 				}
-				assert.ok(closed, "The view closes");
+				return result;
 			},
 		},
 	};
@@ -735,6 +737,7 @@ test("an excluded session model leaves the note to the configured fallback, or t
 		await nextTick();
 		assert.match(screens[0], /Excluded model\s+none/);
 		assert.match(screens[1], /Type to filter/);
+		assert.match(screens[1], /auto\/router/);
 		assert.match(screens[5], /test\/excluded/);
 		assert.doesNotMatch(screens[5], /test\/spare|vendor\/writer/);
 		assert.match(screens[8], /other\/vendor\/writer/);
@@ -753,7 +756,8 @@ test("an excluded session model leaves the note to the configured fallback, or t
 		await command.handler("", ctx);
 		assert.match(screens.at(-3)!, /#1 · .* · other\/vendor\/writer \(fallback for test\/excluded\) · thinking: off/);
 		assert.match(screens.at(-3)!, /s settings/);
-		assert.match(screens.at(-2)!, /other\/vendor\/writer \(fallback for test\/excluded\)/);
+		assert.match(screens.at(-2)!, /Afterword #1 · [\s\S]*other\/vendor\/writer \(fallback for test\/excluded\)/);
+		assert.deepEqual(keys, []);
 
 		// The excluded model never writes, even when its fallback cannot.
 		append("more");
