@@ -52,9 +52,12 @@ otherwise it records an important decision and its rationale. Done during a runn
 agent turn is skipped (`agent busy`), and a turn that starts during generation
 interrupts it: a request with the session's ID could disturb that turn.
 
-When a request starts, Pi shows `Generating afterword…`. After SQLite commits a new
-note, Pi prints `Afterword saved (cost $…):` followed by the exact note. On `/new`, the
-confirmation appears in the new session; on quit it prints to the terminal.
+When a request starts, Pi shows `Generating afterword…`. The terminal tab shows
+progress during generation in Kitty or when Pi's `terminal.showTerminalProgress`
+is enabled. Set it to `false` to disable tab progress even in Kitty.
+After SQLite commits a new note, Pi prints `Afterword saved (cost $…):` followed
+by the exact note. On `/new`, the confirmation appears in the new session; on quit
+it prints to the terminal.
 Skipped or already-saved conversations produce neither message.
 
 The request carries the whole session context, including thinking and images

@@ -126,6 +126,7 @@ function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, forcedPrompt: string 
 	const settings = pi.getSettings();
 	return {
 		history: settings.images?.blockImages ? withoutImages(history) : history, hash, sessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd,
+		showProgress: settings.terminal?.showTerminalProgress ?? !!process.env.KITTY_WINDOW_ID,
 		model: ctx.model, thinkingLevel: pi.getThinkingLevel(), thinkingBudgets: settings.thinkingBudgets, busy: !ctx.isIdle(),
 	};
 }
@@ -484,9 +485,22 @@ export default function (pi: ExtensionAPI): void {
 	pi.on("session_tree", () => { runOptions = undefined; }); // The run belonged to the branch just left.
 	// A real turn that starts during generation takes precedence over the afterword request.
 	const generating = new Set<AbortController>();
+	// Direct model requests bypass Pi's turn progress. Refresh OSC 9;4 at Kitty's tab animation rate.
+	let progress: ReturnType<typeof setInterval> | "agent" | undefined;
+	const stopProgress = (handoff = false) => {
+		if (!progress) return;
+		if (progress !== "agent") clearInterval(progress);
+		progress = handoff ? "agent" : undefined;
+		if (!handoff) process.stdout.write("\x1b]9;4;0\x1b\\");
+	};
 	pi.on("agent_start", () => {
 		runOptions = pendingOptions;
+		stopProgress(true); // Don't clear the new turn's indicator.
 		for (const controller of generating) controller.abort();
+	});
+	pi.on("agent_settled", () => {
+		// Kitty can show our progress even when Pi's own terminal progress is off.
+		if (progress === "agent") stopProgress();
 	});
 
 	// Async converts snapshot/setup exceptions into registered work, not bus errors.
@@ -536,6 +550,12 @@ export default function (pi: ExtensionAPI): void {
 		};
 		const work = Promise.race([record(ctx, state, reason, taskId, signal, deadline, attempts, (model) => {
 			fallback = model;
+			if (state.showProgress && process.stdout.isTTY && (!progress || progress === "agent")) {
+				const busy = () => process.stdout.write("\x1b]9;4;3\x1b\\");
+				busy();
+				progress = setInterval(busy, process.env.KITTY_WINDOW_ID ? 125 : 1000);
+				progress.unref();
+			}
 			notify(model ? `Generating afterword with fallback model ${model}…` : "Generating afterword…");
 		}), interrupted])
 			.then((note) => {
@@ -572,6 +592,7 @@ export default function (pi: ExtensionAPI): void {
 				source?.removeEventListener("abort", onSourceAbort);
 				generating.delete(controller);
 				active.delete(key);
+				if (!generating.size && progress !== "agent") stopProgress();
 			});
 		active.set(key, work);
 		return work;
@@ -626,6 +647,7 @@ export default function (pi: ExtensionAPI): void {
 			console.error("pi-afterword: note was not saved (session context unavailable).");
 		} finally {
 			lifetime.abort();
+			stopProgress();
 			unsubscribe?.();
 			unsubscribe = undefined;
 		}
