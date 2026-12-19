@@ -341,6 +341,24 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 	const logs: any[] = [];
 	let thinking = "high";
 	const settings: any = { thinkingBudgets: { high: 4096 } };
+	const busy = "\x1b]9;4;3\x1b\\", clear = "\x1b]9;4;0\x1b\\";
+	const progress: string[] = [];
+	const kitty = process.env.KITTY_WINDOW_ID;
+	const tty = process.stdout.isTTY;
+	process.env.KITTY_WINDOW_ID = "1";
+	process.stdout.isTTY = true;
+	t.after(() => {
+		process.stdout.isTTY = tty;
+		if (kitty === undefined) delete process.env.KITTY_WINDOW_ID;
+		else process.env.KITTY_WINDOW_ID = kitty;
+	});
+	const write = process.stdout.write.bind(process.stdout);
+	t.mock.method(process.stdout, "write", (...args: Parameters<typeof write>) => {
+		const [chunk] = args;
+		if (typeof chunk !== "string" || !chunk.startsWith("\x1b]9;4;")) return write(...args);
+		progress.push(chunk);
+		return true;
+	});
 	const pi = {
 		registerCommand: () => {},
 		on: (event: string, handler: Function) => handlers.set(event, handler),
@@ -433,16 +451,24 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		let finishDone!: (value: any) => void;
 		provider = () => new Promise((resolve) => { finishDone = resolve; });
 		const pinoteLifetime = new AbortController();
+		assert.deepEqual(progress, [], "Skipped sessions don't flash the tab");
+		t.mock.timers.enable({ apis: ["setInterval"] });
 		const completing = done(pinoteLifetime.signal);
 		for (let i = 0; i < 100 && !finishDone; i++) await nextTick();
 		assert.equal(typeof finishDone, "function");
 		assert.deepEqual(notices.splice(0), ["Generating afterword…"]);
 		assert.deepEqual(terminal, []);
+		assert.deepEqual(progress, [busy]);
+		t.mock.timers.tick(125);
+		assert.deepEqual(progress, [busy, busy], "Refresh Kitty's tab animation while waiting");
 		pinoteLifetime.abort("quit"); // Pinote’s earlier shutdown handler tears down its lifetime first.
 		const quitting = handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
 		finishDone(result());
 		await Promise.all([completing, quitting]);
 		provider = async () => result();
+		t.mock.timers.tick(250);
+		t.mock.timers.reset();
+		assert.deepEqual(progress.splice(0), [busy, busy, clear], "One shared indicator stops on save");
 		assert.equal(calls, 1, "Concurrent Done and quit share one request");
 		let saved = rows();
 		assert.equal(saved.length, 1);
@@ -464,6 +490,7 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		assert.equal(calls, 1, "SQLite deduplication survives extension reload");
 		await handlers.get("session_shutdown")!({ reason: "new" }, ctx);
 		assert.equal(calls, 1, "/new does not regenerate an unchanged Done lesson");
+		assert.deepEqual(progress, [], "Duplicates don't flash the tab");
 		assert.deepEqual(notices, []);
 		assert.deepEqual(terminal, []);
 		await handlers.get("session_start")!({ reason: "resume" }, ctx);
@@ -475,6 +502,7 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		saved = rows();
 		assert.equal(saved.length, 2);
 		assert.equal(saved[1].reason, "new");
+		assert.deepEqual(progress.splice(0), [busy, clear]);
 		assert.equal(saved[1].session_id, session.getSessionId());
 		assert.equal(saved[1].thinking_level, "off");
 		assert.equal(saved[1].task_id, null);
@@ -484,6 +512,7 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		append("invalid response");
 		note = Array(31).fill("word").join(" ");
 		await done();
+		assert.deepEqual(progress.splice(0), [busy, clear], "Retries share one indicator even on failure");
 		assert.equal(rows().length, 2, "Overlong text is rejected, not silently cut");
 		assert.deepEqual(notices.splice(0), ["Generating afterword…", "Afterword was not saved (note too long). Task completion will continue."]);
 		assert.deepEqual(requests.slice(-3).map((request) => request.at(-1).content.match(/^That lesson has 31 words; the limit is 30\. Rewrite it in at most (\d+) words/)?.[1]),
@@ -492,10 +521,13 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		assert.deepEqual(logs.at(-1).attempts.map((attempt: any) => [attempt.stopReason, attempt.words]), [["stop", 31], ["stop", 31], ["stop", 31]]);
 		assert.doesNotMatch(JSON.stringify(logs), /word word/, "Diagnostics never contain note text");
 		const short = "The model shortened its own overlong note when asked.";
+		settings.terminal = { showTerminalProgress: false };
 		const replies = [Array(31).fill("word").join(" "), short];
 		provider = async () => { note = replies.shift()!; return result(); };
 		await done();
 		provider = async () => result();
+		assert.deepEqual(progress, [], "An explicit opt-out also applies in Kitty");
+		delete settings.terminal;
 		assert.equal(rows().at(-1)!.note, short);
 		assert.equal(requests.at(-1)!.at(-2).content[0].text, Array(31).fill("word").join(" "), "The model sees its own rejected note");
 		assert.partialDeepStrictEqual(logs.at(-1), { outcome: "saved", attempts: [{ words: 31, usage }, { words: 9, usage }] });
@@ -546,6 +578,7 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		await done();
 		assert.match(JSON.stringify(requests.at(-1)), /PROJECT-MARKER/, "Unforced runs keep Pi's recorded system messages");
 		deleteLast();
+		progress.length = 0;
 		append("agent still running");
 		idle = false;
 		const beforeBusy = calls;
@@ -560,6 +593,7 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		idle = true;
 		assert.equal(calls, beforeBusy, "Idle is rechecked when the request would be sent");
 		assert.equal(logs.at(-1).failure, "agent busy");
+		assert.deepEqual(progress, [], "Busy skips leave the agent's indicator alone");
 		let finishTurn!: (value: any) => void;
 		provider = () => new Promise((resolve) => { finishTurn = resolve; });
 		const overtaken = done();
@@ -568,6 +602,9 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		assert.equal(signals.at(-1)!.aborted, true, "A real turn ends the afterword request");
 		finishTurn(result());
 		await overtaken;
+		assert.deepEqual(progress, [busy], "Don't clear the incoming turn's progress");
+		handlers.get("agent_settled")!({}, ctx);
+		assert.deepEqual(progress.splice(0), [busy, clear], "No stale progress when the turn settles");
 		provider = async () => result();
 		assert.equal(logs.at(-1).failure, "interrupted");
 		notices.splice(0);
@@ -632,6 +669,9 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		const now = performance.now.bind(performance);
 		const hung = t.mock.method(performance, "now", () => now() + elapsed);
 		elapsed = 0;
+		progress.length = 0;
+		delete process.env.KITTY_WINDOW_ID;
+		settings.terminal = { showTerminalProgress: true };
 		const pending = done();
 		for (let i = 0; i < 100 && !release; i++) await nextTick();
 		assert.equal(typeof release, "function");
@@ -639,6 +679,7 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		t.mock.timers.tick(20_000);
 		await pending;
 		hung.mock.restore();
+		assert.deepEqual(progress, [busy, clear], "Pi's terminal progress opt-in works outside Kitty and clears on timeout");
 		assert.equal(logs.at(-1).failure, "timed out");
 		assert.ok(logs.at(-1).attempts[0].ms >= 20_000, "A still-pending request reports its elapsed time");
 		t.mock.timers.reset();

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.0
+
+- Show terminal tab progress while generating an afterword in Kitty or when Pi's terminal progress setting is enabled.
+
 ## 0.14.0
 
 - Exclude one session model from writing afterwords and let a configurable fallback model write them instead: set both with `s` in `/pi-afterword` or `/pi-afterword settings`. Notes written by the fallback say so in the list, details and save messages; without a usable fallback no note is saved.
