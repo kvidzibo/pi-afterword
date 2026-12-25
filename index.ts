@@ -3,7 +3,7 @@ import { chmodSync, closeSync, mkdirSync, openSync, statSync, writeSync } from "
 import { join } from "node:path";
 import { getCurrentSystemMessage, getSupportedThinkingLevels, type Message, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { convertToLlm, DynamicBorder, ExtensionSelectorComponent, getAgentDir, getSelectListTheme, getSettingsListTheme, keyHint, rawKeyHint, serializeConversation, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Container, fuzzyFilter, Input, ScrollView, SelectList, SettingsList, Spacer, Text, type Component } from "@earendil-works/pi-tui";
+import { Container, fuzzyFilter, Input, ScrollView, SelectList, SettingsList, Spacer, Text, type Component, type SettingItem } from "@earendil-works/pi-tui";
 
 const MIN_AGENT_TURNS = 10;
 const DEADLINE_MS = 20_000;
@@ -44,24 +44,30 @@ class Failure extends Error {
 const detail = (error: unknown) => String(error instanceof Error ? error.message : error).slice(0, 200);
 
 const modelKey = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
+const CURRENT = "Current";
 const DEFAULTS = { model: "openai-codex/gpt-6.2-sol", thinking: "medium" };
 type LessonSettings = typeof DEFAULTS;
 type Generation = { settings?: LessonSettings; attempts: Attempt[] };
 
-function levels(model: NonNullable<ExtensionContext["model"]>) {
+function levels(model: NonNullable<ExtensionContext["model"]>, followChat = false) {
 	// OpenRouter exposes its routing aliases as ordinary completion models, not Pi virtuals.
 	if (model.api === "pi-virtual" || (model.provider === "openrouter" &&
 		(model.id === "auto" || model.id.startsWith("openrouter/") || model.id === "typesafe/jev-router"))) return [];
+	// Current follows Pi's own effort mapping, including aliases selected in the chat.
+	if (followChat) return getSupportedThinkingLevels(model);
 	// Codex maps some levels to a different effort (e.g. Sol minimal → low).
 	return getSupportedThinkingLevels(model).filter((level) => model.api !== "openai-codex-responses" ||
 		level === "off" || (model.thinkingLevelMap?.[level] ?? level) === level);
 }
 
-function lessonModel(ctx: ExtensionContext, key: string) {
-	const slash = key.indexOf("/"); // Model IDs themselves can contain slashes.
-	if (slash <= 0) return;
-	const model = ctx.modelRegistry.find(key.slice(0, slash), key.slice(slash + 1));
-	if (model && ctx.modelRegistry.hasConfiguredAuth(model)) return { writer: model, levels: levels(model) };
+function lessonModel(ctx: ExtensionContext, key: string, chat: ExtensionContext["model"]) {
+	let model = chat;
+	if (key !== CURRENT) {
+		const slash = key.indexOf("/"); // Model IDs themselves can contain slashes.
+		if (slash <= 0) return;
+		model = ctx.modelRegistry.find(key.slice(0, slash), key.slice(slash + 1));
+	}
+	if (model && ctx.modelRegistry.hasConfiguredAuth(model)) return { writer: model, levels: levels(model, key === CURRENT) };
 }
 
 type Completion = { taskId: number; signal: AbortSignal; waitUntil: (work: Promise<unknown>) => void };
@@ -159,7 +165,7 @@ function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, forcedPrompt: string 
 	return {
 		history: settings.images?.blockImages ? withoutImages(history) : history, hash, sessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd,
 		showProgress: settings.terminal?.showTerminalProgress ?? !!process.env.KITTY_WINDOW_ID,
-		model: ctx.model, busy: !ctx.isIdle(),
+		model: ctx.model, thinking: pi.getThinkingLevel(), thinkingBudgets: settings.thinkingBudgets, busy: !ctx.isIdle(),
 	};
 }
 
@@ -181,9 +187,12 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 		finally { db.close(); }
 	});
 	if (!settings) return;
-	generation.settings = settings;
-	const selected = lessonModel(ctx, settings.model);
-	const thinking = selected?.levels.find((level) => level === settings.thinking);
+	// Resolve Current from the trigger snapshot, not a later chat or a shortening retry.
+	const followChat = settings.model === CURRENT;
+	const selected = lessonModel(ctx, settings.model, state.model);
+	const requested = followChat ? state.thinking : settings.thinking;
+	generation.settings = { model: selected ? modelKey(selected.writer) : settings.model, thinking: requested };
+	const thinking = selected?.levels.find((level) => level === requested);
 	if (!selected || !thinking) throw new Failure("lesson model or thinking unavailable");
 	// Anthropic can opt into server-side model substitution. Never change the chat's registry entry.
 	let { writer } = selected;
@@ -197,13 +206,14 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 		? { ...message, providerThinkingLevel: undefined } : message);
 	let messages: Message[] = [...messagesForLesson, { role: "user", content: INSTRUCTION, timestamp: Date.now() }];
 	const options: SimpleStreamOptions = { reasoning: thinking === "off" ? undefined : thinking, sessionId, disableContinuation: true, transport: "sse" };
+	if (followChat) options.thinkingBudgets = state.thinkingBudgets;
 	let result, author, note: string;
 	while (true) {
 		check(); // Never start a request whose result could not be saved.
 		// A running turn takes precedence over the lesson request.
 		// Checked before each request: nothing awaits between this and sending it.
 		if (busy || !ctx.isIdle()) throw new Failure("agent busy");
-		if (!attempts.length) onGenerating(settings);
+		if (!attempts.length) onGenerating(generation.settings);
 		const attempt: Attempt = { started: performance.now() };
 		attempts.push(attempt);
 		// A shortening request carries the note, which a provider error may echo: keep its detail out of the log.
@@ -284,39 +294,45 @@ type Custom = Parameters<Parameters<ExtensionContext["ui"]["custom"]>[0]>;
 type Theme = Custom[1];
 type Keybindings = Custom[2];
 
-async function showSettings(ctx: ExtensionContext): Promise<void> {
+async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 	let db: Database | undefined;
 	try {
 		db = await database();
 		const storage = db;
 		let settings = readSettings(storage);
 		const models = ctx.modelRegistry.getAvailable().filter((model) => levels(model).length).map(modelKey).sort();
-		const choices = (key: string) => lessonModel(ctx, key)?.levels ?? [];
+		const choices = (key: string) => lessonModel(ctx, key, ctx.model)?.levels ?? [];
 		await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
 			const header = new Text("", 1, 0);
+			const thinkingItem: SettingItem = { id: "thinking", label: "Thinking", currentValue: settings.thinking };
+			const pickThinking: SettingItem["submenu"] = (current, close) => {
+				const supported = choices(settings.model);
+				return settingPicker(theme, keybindings, "Lesson thinking", supported.length ? settings.model : "Choose an available model first.",
+					supported, current, close, () => close());
+			};
 			const list = new SettingsList([
 				{
 					id: "model", label: "Model", currentValue: settings.model,
-					description: "All sessions send their full context to this model's provider. No fallback.",
-					submenu: (current, close) => settingPicker(theme, keybindings, "Lesson model",
-						"Choose a model with credentials. Its provider receives the full session context.", models, current, close, () => close()),
-				},
-				{
-					id: "thinking", label: "Thinking", currentValue: settings.thinking,
-					description: "Applies to lessons and shortening retries, independently of chat settings.",
-					submenu: (current, close) => {
-						const supported = choices(settings.model);
-						return settingPicker(theme, keybindings, "Lesson thinking", supported.length ? settings.model : "Choose an available model first.",
-							supported, current, close, () => close());
+					description: "Current follows each chat's model and thinking. The selected provider receives the full context.",
+					submenu: (_, close) => {
+						// Keep Current beside the saved choice even in catalogs with hundreds of models.
+						const options = models.filter((key) => key !== settings.model);
+						if (models.includes(settings.model)) options.unshift(settings.model);
+						options.unshift(CURRENT);
+						return settingPicker(theme, keybindings, "Lesson model",
+							"Current follows the chat model and thinking level. A fixed model receives every session's full context.",
+							options, settings.model, close, () => close());
 					},
 				},
+				thinkingItem,
 				{
 					id: "reset", label: "Reset to defaults", currentValue: "", values: [""],
 					description: `Restore ${DEFAULTS.model} with ${DEFAULTS.thinking} thinking.`,
 				},
 			], 3, getSettingsListTheme(), (id, value) => {
 				let next: LessonSettings;
-				if (id === "model") {
+				if (id === "model" && value === CURRENT) next = { model: CURRENT, thinking: CURRENT };
+				else if (id === "model") {
 					const supported = choices(value);
 					const thinking = supported.find((level) => level === settings.thinking) ??
 						supported.find((level) => level === DEFAULTS.thinking) ?? supported[0];
@@ -338,11 +354,16 @@ async function showSettings(ctx: ExtensionContext): Promise<void> {
 				update();
 			}, () => done());
 			const update = () => {
-				const available = choices(settings.model).some((level) => level === settings.thinking);
+				const followChat = settings.model === CURRENT;
+				const thinking = followChat ? pi.getThinkingLevel() : settings.thinking;
+				const available = choices(settings.model).some((level) => level === thinking);
 				const status = available ? theme.fg("muted", " · Changes save immediately") : theme.fg("warning", " · Unavailable — lessons will be skipped");
 				header.setText(theme.bold(theme.fg("accent", "Afterword settings")) + status);
-				list.updateValue("model", settings.model);
-				list.updateValue("thinking", settings.thinking);
+				thinkingItem.description = followChat ? "Follows the chat. Choose a fixed model to set thinking separately." :
+					"Applies to lessons and shortening retries, independently of chat settings.";
+				thinkingItem.submenu = followChat ? undefined : pickThinking;
+				list.updateValue("model", followChat && ctx.model ? `${CURRENT} (${modelKey(ctx.model)})` : settings.model);
+				list.updateValue("thinking", followChat ? `${CURRENT} (${thinking})` : thinking);
 				tui.requestRender();
 			};
 			const container = new Container();
@@ -375,7 +396,7 @@ export default function (pi: ExtensionAPI): void {
 				ctx.ui.notify("/pi-afterword requires interactive mode.", "error");
 				return;
 			}
-			if (args.trim() === "settings") return showSettings(ctx);
+			if (args.trim() === "settings") return showSettings(pi, ctx);
 			let notes;
 			let reviewed = 0; // Notes up to this ID have been reviewed; 0 means none.
 			try {
@@ -483,7 +504,7 @@ export default function (pi: ExtensionAPI): void {
 				});
 				if (index === undefined) return;
 				if (index === "settings") {
-					await showSettings(ctx);
+					await showSettings(pi, ctx);
 					continue;
 				}
 				if (index === "reviewed") {

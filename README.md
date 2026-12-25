@@ -89,16 +89,19 @@ Press `s` in the list or run `/pi-afterword settings`. Changes save immediately
 for all projects and sessions in this Pi agent directory. They never change
 your chat model or thinking level.
 
-- **Model:** Type to filter models with configured credentials. Pi virtual models
-  and known OpenRouter routing aliases are excluded. Changing models keeps
-  the current thinking level if supported, otherwise it selects medium or the
-  first supported level.
-- **Thinking:** Choose a level supported by that model. Non-reasoning models
-  use `off`.
+- **Model → Current:** Follow each chat's model and thinking level. The menu
+  shows both current values. Afterword captures them when a lesson starts,
+  so shortening uses the same pair even if you switch models in the meantime.
+- **Fixed model:** Type to filter models with configured credentials. Changing
+  models keeps the previous fixed thinking level if supported, otherwise it
+  selects medium or the first supported level.
+- **Thinking:** Choose a level supported by the fixed model. Non-reasoning
+  models use `off`. In Current mode this row follows the chat automatically.
 - **Reset to defaults:** Restore `openai-codex/gpt-6.2-sol` and `medium`.
 
-Generation and shortening use the same selection. If the saved model, credentials
-or level are unavailable, Afterword skips the lesson rather than switching models.
+Pi virtual models and known OpenRouter routing aliases are excluded in both
+modes. If the model, credentials or level are unavailable, Afterword skips
+the lesson rather than switching models.
 Old excluded and fallback model settings are ignored. A different chat model's
 prompt cache cannot be reused; expect the full input cost unless the lesson model
 has cached the same context.

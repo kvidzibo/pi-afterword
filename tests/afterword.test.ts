@@ -783,13 +783,14 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 	const handlers = new Map<string, Function>();
 	const logs: any[] = [];
 	let command: any;
+	let chatThinking = "off";
 	afterword({
 		registerCommand: (_name: string, definition: any) => { command = definition; },
 		on: (event: string, handler: Function) => handlers.set(event, handler),
 		events: { on: () => () => {} },
 		appendEntry: (_type: string, data: any) => logs.push(data),
-		getThinkingLevel: () => "off",
-		getSettings: () => ({}),
+		getThinkingLevel: () => chatThinking,
+		getSettings: () => ({ thinkingBudgets: { high: 4096 } }),
 	});
 	const session = SessionManager.inMemory(temp);
 	const append = (text: string) => {
@@ -807,6 +808,7 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 	let authenticated = true;
 	let otherEnabled = true;
 	let shorten = false;
+	const budgets: unknown[] = [];
 	const writers: unknown[] = [];
 	const screens: string[] = [];
 	let keys: string[] = [];
@@ -820,6 +822,7 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 			hasConfiguredAuth: (model: unknown) => model === other ? otherEnabled : authenticated,
 			streamSimple(model: unknown, _context: unknown, options: any) {
 				writers.push([model, options.reasoning]);
+				budgets.push(options.thinkingBudgets);
 				const text = shorten ? "long ".repeat(31) : "Keep lessons independent of chat settings.";
 				shorten = false;
 				return { result: async () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }], usage: { cost: { total: 0.01 } } }) };
@@ -945,6 +948,44 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 		second.appendMessage({ role: "user", content: "After reset", timestamp: Date.now() });
 		await quit();
 		assert.deepEqual(writers.at(-1), [sol, "medium"]);
+
+		ctx.model = other;
+		chatThinking = "high";
+		view = await edit(enter, "\x1b[A", enter, down, enter);
+		assert.match(screens[1], /Current\s+→ openai-codex\/gpt-6.2-sol/, "Current is directly above the saved model");
+		assert.match(view, /Model\s+Current \(other\/vendor\/writer\)/);
+		assert.match(view, /Thinking\s+Current \(high\)/);
+		assert.match(view, /Choose a fixed model/, "Thinking cannot be independently changed in Current mode");
+		assert.deepEqual(query("SELECT value FROM settings WHERE key IN ('lesson_model', 'lesson_thinking')").map((row) => row.value), ["Current", "Current"]);
+
+		second.appendMessage({ role: "user", content: "Current mode", timestamp: Date.now() });
+		shorten = true;
+		await handlers.get("session_start")!({ reason: "reload" }, ctx);
+		const pending = handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
+		ctx.model = plain;
+		chatThinking = "off";
+		await pending;
+		assert.deepEqual(writers.slice(-2), [[direct, "high"], [direct, "high"]], "Use the chat at trigger time, including for shortening");
+		assert.deepEqual(budgets.slice(-2), [{ high: 4096 }, { high: 4096 }]);
+		assert.partialDeepStrictEqual(logs.at(-1), { writer: "other/vendor/writer", thinkingLevel: "high" });
+		assert.partialDeepStrictEqual(query("SELECT * FROM afterwords ORDER BY id DESC")[0], { model: "other/vendor/writer", thinking_level: "high" });
+
+		ctx.sessionManager = session;
+		append("changed chat");
+		assert.match(await edit(), /Current \(test\/plain\)[\s\S]*Current \(off\)/);
+		await quit();
+		assert.deepEqual(writers.at(-1), [plain, undefined], "Current follows the next session without reconfiguration");
+		assert.partialDeepStrictEqual(logs.at(-1), { writer: "test/plain", thinkingLevel: "off" });
+		ctx.model = undefined;
+		append("missing chat");
+		const count = writers.length;
+		await quit();
+		assert.equal(writers.length, count, "Current never falls back to Sol when there is no chat model");
+		await edit(enter, ..."writer", enter, down, enter, esc);
+		assert.match(screens.at(-2)!, /Lesson thinking/, "Choosing a fixed model re-enables thinking selection");
+		await edit(down, down, enter);
+		assert.match(await edit(), /Model\s+openai-codex\/gpt-6.2-sol[\s\S]*Thinking\s+medium/);
+		ctx.sessionManager = second;
 
 		// A second menu changes provider while the first still shows Sol Medium.
 		const warnings: string[] = [];

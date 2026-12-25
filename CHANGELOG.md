@@ -3,7 +3,7 @@
 ## 0.16.0
 
 - Generate and shorten lessons with a dedicated model and thinking level, defaulting to GPT-6.2 Sol Medium. Full session context goes to the selected provider (OpenAI Codex by default), even for chats on other providers.
-- Choose a model and supported thinking level or reset both defaults in `/pi-afterword settings`. Settings apply across sessions. Unavailable selections skip generation without falling back. Existing notes keep their original metadata.
+- Choose **Current** to follow each chat's model and thinking level, pick a fixed pair, or reset both defaults in `/pi-afterword settings`. Settings apply across sessions. Unavailable selections skip generation without falling back. Existing notes keep their original metadata.
 
 ## 0.15.0
 
