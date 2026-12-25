@@ -803,7 +803,7 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 		thinkingLevelMap: { off: null, minimal: null, medium: null } };
 	const plain = { provider: "test", id: "plain", api: "openai-completions", reasoning: false };
 	const router = { provider: "auto", id: "router", api: "pi-virtual", reasoning: true };
-	const gateway = { provider: "openrouter", id: "openrouter/auto", api: "openai-completions", reasoning: true };
+	const gateways = ["auto", "openrouter/auto"].map((id) => ({ provider: "openrouter", id, api: "openai-completions", reasoning: true }));
 	let authenticated = true;
 	let otherEnabled = true;
 	let shorten = false;
@@ -813,9 +813,9 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 	const ctx: any = {
 		mode: "tui", hasUI: true, cwd: temp, sessionManager: session, isIdle: () => true, model: { provider: "test", id: "chat" },
 		modelRegistry: {
-			getAvailable: () => [sol, other, plain, router, gateway],
+			getAvailable: () => [sol, other, plain, router, ...gateways],
 			find(provider: string, id: string) {
-				return [available, other, plain, router, gateway].find((model) => model?.provider === provider && model.id === id);
+				return [available, other, plain, router, ...gateways].find((model) => model?.provider === provider && model.id === id);
 			},
 			hasConfiguredAuth: (model: unknown) => model === other ? otherEnabled : authenticated,
 			streamSimple(model: unknown, _context: unknown, options: any) {
@@ -968,13 +968,16 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 		assert.match(await edit(), /Model\s+test\/plain/, "A stale edit must not restore the previous provider");
 
 		const previousCalls = writers.length;
-		const stored = db();
-		try { stored.exec("UPDATE settings SET value = 'openrouter/openrouter/auto' WHERE key = 'lesson_model'"); }
-		finally { stored.close(); }
 		second.appendMessage({ role: "user", content: "Router check", timestamp: Date.now() });
-		await quit();
-		assert.equal(writers.length, previousCalls, "A previously stored router is not used");
-		assert.partialDeepStrictEqual(logs.at(-1), { failure: "lesson model or thinking unavailable", attempts: [] });
+		for (const gateway of gateways) {
+			const stored = db();
+			const key = `openrouter/${gateway.id}`;
+			try { stored.prepare("UPDATE settings SET value = ? WHERE key = 'lesson_model'").run(key); }
+			finally { stored.close(); }
+			await quit();
+			assert.equal(writers.length, previousCalls, "A previously stored router is not used");
+			assert.partialDeepStrictEqual(logs.at(-1), { writer: key, failure: "lesson model or thinking unavailable", attempts: [] });
+		}
 	} finally {
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previous;
