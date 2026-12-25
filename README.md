@@ -89,9 +89,10 @@ Press `s` in the list or run `/pi-afterword settings`. Changes save immediately
 for all projects and sessions in this Pi agent directory. They never change
 your chat model or thinking level.
 
-- **Model:** Type to filter models with configured credentials. Virtual routers
-  are excluded. Changing models keeps the current thinking level if supported,
-  otherwise selects medium or the first supported level.
+- **Model:** Type to filter models with configured credentials. Pi virtual models
+  and known OpenRouter routing aliases are excluded. Changing models keeps
+  the current thinking level if supported, otherwise it selects medium or the
+  first supported level.
 - **Thinking:** Choose a level supported by that model. Non-reasoning models
   use `off`.
 - **Reset to defaults:** Restore `openai-codex/gpt-6.2-sol` and `medium`.

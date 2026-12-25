@@ -49,7 +49,9 @@ type LessonSettings = typeof DEFAULTS;
 type Generation = { settings?: LessonSettings; attempts: Attempt[] };
 
 function levels(model: NonNullable<ExtensionContext["model"]>) {
-	if (model.api === "pi-virtual") return []; // A router could silently switch writers.
+	// OpenRouter exposes its routing aliases as ordinary completion models, not Pi virtuals.
+	if (model.api === "pi-virtual" || (model.provider === "openrouter" &&
+		(model.id.startsWith("openrouter/") || model.id === "typesafe/jev-router"))) return [];
 	// Codex maps some levels to a different effort (e.g. Sol minimal → low).
 	return getSupportedThinkingLevels(model).filter((level) => model.api !== "openai-codex-responses" ||
 		level === "off" || (model.thinkingLevelMap?.[level] ?? level) === level);

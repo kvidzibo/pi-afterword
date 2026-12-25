@@ -803,6 +803,7 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 		thinkingLevelMap: { off: null, minimal: null, medium: null } };
 	const plain = { provider: "test", id: "plain", api: "openai-completions", reasoning: false };
 	const router = { provider: "auto", id: "router", api: "pi-virtual", reasoning: true };
+	const gateway = { provider: "openrouter", id: "openrouter/auto", api: "openai-completions", reasoning: true };
 	let authenticated = true;
 	let otherEnabled = true;
 	let shorten = false;
@@ -812,9 +813,9 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 	const ctx: any = {
 		mode: "tui", hasUI: true, cwd: temp, sessionManager: session, isIdle: () => true, model: { provider: "test", id: "chat" },
 		modelRegistry: {
-			getAvailable: () => [sol, other, plain, router],
+			getAvailable: () => [sol, other, plain, router, gateway],
 			find(provider: string, id: string) {
-				return [available, other, plain, router].find((model) => model?.provider === provider && model.id === id);
+				return [available, other, plain, router, gateway].find((model) => model?.provider === provider && model.id === id);
 			},
 			hasConfiguredAuth: (model: unknown) => model === other ? otherEnabled : authenticated,
 			streamSimple(model: unknown, _context: unknown, options: any) {
@@ -907,7 +908,7 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 		};
 		let view = await edit(enter, ..."writer", enter, down, enter, down, enter);
 		assert.match(screens[1], /other\/vendor\/writer/);
-		assert.doesNotMatch(screens[1], /auto\/router/);
+		assert.doesNotMatch(screens[1], /auto\/router|openrouter\/auto/);
 		assert.doesNotMatch(screens[7], /test\/plain|openai-codex/);
 		assert.match(screens.at(-3)!, /low[\s\S]*high/);
 		assert.doesNotMatch(screens.at(-3)!, /medium|minimal|off/);
@@ -965,6 +966,15 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 		await command.handler("settings", { ...ctx, ui: staleUI });
 		assert.match(warnings.join(" "), /changed in another session/);
 		assert.match(await edit(), /Model\s+test\/plain/, "A stale edit must not restore the previous provider");
+
+		const previousCalls = writers.length;
+		const stored = db();
+		try { stored.exec("UPDATE settings SET value = 'openrouter/openrouter/auto' WHERE key = 'lesson_model'"); }
+		finally { stored.close(); }
+		second.appendMessage({ role: "user", content: "Router check", timestamp: Date.now() });
+		await quit();
+		assert.equal(writers.length, previousCalls, "A previously stored router is not used");
+		assert.partialDeepStrictEqual(logs.at(-1), { failure: "lesson model or thinking unavailable", attempts: [] });
 	} finally {
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previous;
