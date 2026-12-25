@@ -108,6 +108,24 @@ function readSettings(db: Database): LessonSettings {
 	return { model: String(values.get("lesson_model") ?? ""), thinking: String(values.get("lesson_thinking") ?? "") };
 }
 
+// Another Pi session may have changed the provider while this menu was open.
+function saveSettings(db: Database, previous: LessonSettings, next: LessonSettings) {
+	db.exec("BEGIN IMMEDIATE");
+	try {
+		const current = readSettings(db);
+		const stale = current.model !== previous.model || current.thinking !== previous.thinking;
+		if (!stale) {
+			db.prepare(`INSERT INTO settings (key, value) VALUES ('lesson_model', ?), ('lesson_thinking', ?)
+				ON CONFLICT (key) DO UPDATE SET value = excluded.value`).run(next.model, next.thinking);
+		}
+		db.exec("COMMIT");
+		return { stale, settings: stale ? current : next };
+	} catch (error) {
+		db.exec("ROLLBACK");
+		throw error;
+	}
+}
+
 /** Pi's own request conversion when images are blocked: each run of images becomes one placeholder. */
 function withoutImages(messages: Message[]): Message[] {
 	return messages.map((message) => {
@@ -165,7 +183,11 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	const selected = lessonModel(ctx, settings.model);
 	const thinking = selected?.levels.find((level) => level === settings.thinking);
 	if (!selected || !thinking) throw new Failure("lesson model or thinking unavailable");
-	const { writer } = selected;
+	// Anthropic can opt into server-side model substitution. Never change the chat's registry entry.
+	let { writer } = selected;
+	if (writer.compat && "allowedFallbackModels" in writer.compat) {
+		writer = { ...writer, compat: { ...writer.compat, allowedFallbackModels: [] } };
+	}
 	// The request never enters the session. Continuation state and Codex's per-session WebSocket
 	// (SSE still sends the session's cache key) stay with the real conversation.
 	// Codex can use the first historical effort as the request baseline, overriding reasoning.
@@ -264,9 +286,8 @@ async function showSettings(ctx: ExtensionContext): Promise<void> {
 	let db: Database | undefined;
 	try {
 		db = await database();
-		let settings = readSettings(db);
-		const save = db.prepare(`INSERT INTO settings (key, value) VALUES ('lesson_model', ?), ('lesson_thinking', ?)
-			ON CONFLICT (key) DO UPDATE SET value = excluded.value`);
+		const storage = db;
+		let settings = readSettings(storage);
 		const models = ctx.modelRegistry.getAvailable().filter((model) => levels(model).length).map(modelKey).sort();
 		const choices = (key: string) => lessonModel(ctx, key)?.levels ?? [];
 		await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
@@ -306,9 +327,9 @@ async function showSettings(ctx: ExtensionContext): Promise<void> {
 				} else if (id === "thinking") next = { ...settings, thinking: value };
 				else next = DEFAULTS;
 				try {
-					// Save both values in one statement before the next keypress or shutdown.
-					save.run(next.model, next.thinking);
-					settings = next;
+					const result = saveSettings(storage, settings, next);
+					settings = result.settings;
+					if (result.stale) ctx.ui.notify("Afterword settings changed in another session. Check the new values and try again.", "warning");
 				} catch {
 					ctx.ui.notify("Afterword settings could not be saved.", "error");
 				}

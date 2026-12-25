@@ -798,7 +798,8 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 	};
 	for (let i = 0; i < 10; i++) append(`step ${i}`);
 	let available: (typeof sol & { thinkingLevelMap?: { medium: string } }) | undefined = sol;
-	const other = { provider: "other", id: "vendor/writer", api: "openai-responses", reasoning: true,
+	const other = { provider: "other", id: "vendor/writer", api: "anthropic-messages", reasoning: true,
+		compat: { allowedFallbackModels: [{ provider: "other", model: "substitute" }] },
 		thinkingLevelMap: { off: null, minimal: null, medium: null } };
 	const plain = { provider: "test", id: "plain", api: "openai-completions", reasoning: false };
 	const router = { provider: "auto", id: "router", api: "pi-virtual", reasoning: true };
@@ -924,7 +925,9 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 		otherEnabled = true;
 		shorten = true;
 		await quit();
-		assert.deepEqual(writers.slice(2), [[other, "high"], [other, "high"]], "Another session uses the same writer and level through shortening");
+		const direct = { ...other, compat: { allowedFallbackModels: [] } };
+		assert.deepEqual(writers.slice(2), [[direct, "high"], [direct, "high"]], "Generation and shortening disable provider fallback");
+		assert.equal(other.compat.allowedFallbackModels.length, 1, "Leave the original chat model untouched");
 		assert.partialDeepStrictEqual(query("SELECT * FROM afterwords ORDER BY id DESC")[0], { model: "other/vendor/writer", thinking_level: "high" });
 
 		view = await edit(enter, ..."plain", enter);
@@ -941,6 +944,27 @@ test("global model and thinking settings default to Sol Medium, ignore legacy ro
 		second.appendMessage({ role: "user", content: "After reset", timestamp: Date.now() });
 		await quit();
 		assert.deepEqual(writers.at(-1), [sol, "medium"]);
+
+		// A second menu changes provider while the first still shows Sol Medium.
+		const warnings: string[] = [];
+		const staleUI = {
+			notify: (message: string) => warnings.push(message),
+			custom: async (factory: Function) => {
+				const menu = factory({ requestRender() {} }, themeModule.theme, getKeybindings(), () => {});
+				menu.handleInput(down);
+				menu.handleInput(enter);
+				await edit(enter, ..."plain", enter);
+				menu.handleInput(down);
+				menu.handleInput(enter);
+				const refreshed = menu.render(100).map(stripVTControlCharacters).join("\n");
+				assert.match(refreshed, /Model\s+test\/plain/);
+				assert.match(refreshed, /Thinking\s+off/);
+				menu.handleInput(esc);
+			},
+		};
+		await command.handler("settings", { ...ctx, ui: staleUI });
+		assert.match(warnings.join(" "), /changed in another session/);
+		assert.match(await edit(), /Model\s+test\/plain/, "A stale edit must not restore the previous provider");
 	} finally {
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previous;
