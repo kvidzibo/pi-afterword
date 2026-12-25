@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, mkdirSync, openSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { getCurrentSystemMessage, type Message, type SimpleStreamOptions } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, getSupportedThinkingLevels, type Message, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { convertToLlm, DynamicBorder, ExtensionSelectorComponent, getAgentDir, getSelectListTheme, getSettingsListTheme, keyHint, rawKeyHint, serializeConversation, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, fuzzyFilter, Input, ScrollView, SelectList, SettingsList, Spacer, Text, type Component, type SettingItem } from "@earendil-works/pi-tui";
 
@@ -44,11 +44,31 @@ class Failure extends Error {
 const detail = (error: unknown) => String(error instanceof Error ? error.message : error).slice(0, 200);
 
 const modelKey = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
-const NO_MODEL = "none";
-// A virtual model routes each request to a physical one, possibly the excluded model.
-const isPhysical = (model: { api?: string }) => model.api !== "pi-virtual";
-const SETTINGS = ["excluded_model", "fallback_model"] as const;
-type Settings = Partial<Record<typeof SETTINGS[number], string>>;
+const CURRENT = "Current";
+const DEFAULTS = { model: "openai-codex/gpt-6.2-sol", thinking: "medium" };
+type LessonSettings = typeof DEFAULTS;
+type Generation = { settings?: LessonSettings; attempts: Attempt[] };
+
+function levels(model: NonNullable<ExtensionContext["model"]>, followChat = false) {
+	// OpenRouter exposes its routing aliases as ordinary completion models, not Pi virtuals.
+	if (model.api === "pi-virtual" || (model.provider === "openrouter" &&
+		(model.id === "auto" || model.id.startsWith("openrouter/") || model.id === "typesafe/jev-router"))) return [];
+	// Current follows Pi's own effort mapping, including aliases selected in the chat.
+	if (followChat) return getSupportedThinkingLevels(model);
+	// Codex maps some levels to a different effort (e.g. Sol minimal → low).
+	return getSupportedThinkingLevels(model).filter((level) => model.api !== "openai-codex-responses" ||
+		level === "off" || (model.thinkingLevelMap?.[level] ?? level) === level);
+}
+
+function lessonModel(ctx: ExtensionContext, key: string, chat: ExtensionContext["model"]) {
+	let model = chat;
+	if (key !== CURRENT) {
+		const slash = key.indexOf("/"); // Model IDs themselves can contain slashes.
+		if (slash <= 0) return;
+		model = ctx.modelRegistry.find(key.slice(0, slash), key.slice(slash + 1));
+	}
+	if (model && ctx.modelRegistry.hasConfiguredAuth(model)) return { writer: model, levels: levels(model, key === CURRENT) };
+}
 
 type Completion = { taskId: number; signal: AbortSignal; waitUntil: (work: Promise<unknown>) => void };
 
@@ -87,13 +107,31 @@ async function database() {
 	} catch (error) { db.close(); throw error; }
 }
 
-function readSettings(db: Awaited<ReturnType<typeof database>>): Settings {
-	const settings: Settings = {};
-	for (const row of db.prepare("SELECT key, value FROM settings WHERE typeof(value) = 'text'").all()) {
-		const key = SETTINGS.find((name) => name === row.key);
-		if (key) settings[key] = String(row.value);
+type Database = Awaited<ReturnType<typeof database>>;
+
+function readSettings(db: Database): LessonSettings {
+	const rows = db.prepare("SELECT key, value FROM settings WHERE key IN ('lesson_model', 'lesson_thinking')").all();
+	if (!rows.length) return DEFAULTS;
+	const values = new Map(rows.map((row) => [row.key, row.value]));
+	return { model: String(values.get("lesson_model") ?? ""), thinking: String(values.get("lesson_thinking") ?? "") };
+}
+
+// Another Pi session may have changed the provider while this menu was open.
+function saveSettings(db: Database, previous: LessonSettings, next: LessonSettings) {
+	db.exec("BEGIN IMMEDIATE");
+	try {
+		const current = readSettings(db);
+		const stale = current.model !== previous.model || current.thinking !== previous.thinking;
+		if (!stale) {
+			db.prepare(`INSERT INTO settings (key, value) VALUES ('lesson_model', ?), ('lesson_thinking', ?)
+				ON CONFLICT (key) DO UPDATE SET value = excluded.value`).run(next.model, next.thinking);
+		}
+		db.exec("COMMIT");
+		return { stale, settings: stale ? current : next };
+	} catch (error) {
+		db.exec("ROLLBACK");
+		throw error;
 	}
-	return settings;
 }
 
 /** Pi's own request conversion when images are blocked: each run of images becomes one placeholder. */
@@ -127,11 +165,11 @@ function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, forcedPrompt: string 
 	return {
 		history: settings.images?.blockImages ? withoutImages(history) : history, hash, sessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd,
 		showProgress: settings.terminal?.showTerminalProgress ?? !!process.env.KITTY_WINDOW_ID,
-		model: ctx.model, thinkingLevel: pi.getThinkingLevel(), thinkingBudgets: settings.thinkingBudgets, busy: !ctx.isIdle(),
+		model: ctx.model, thinking: pi.getThinkingLevel(), thinkingBudgets: settings.thinkingBudgets, busy: !ctx.isIdle(),
 	};
 }
 
-async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeof snapshot>>, reason: Reason, taskId: number | undefined, signal: AbortSignal, deadline: number, attempts: Attempt[], onGenerating: (fallback?: string) => void): Promise<string | undefined> {
+async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeof snapshot>>, reason: Reason, taskId: number | undefined, signal: AbortSignal, deadline: number, generation: Generation, onGenerating: (settings: LessonSettings) => void): Promise<string | undefined> {
 	const check = () => {
 		signal.throwIfAborted();
 		if (performance.now() >= deadline) throw new Failure("timed out");
@@ -141,36 +179,41 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 		catch (error) { throw error instanceof Failure || signal.aborted ? error : new Failure("database error", detail(error)); }
 	};
 	check();
-	const { history, hash, sessionId, cwd, model, thinkingLevel, thinkingBudgets, busy } = state;
-	if (!model) throw new Failure("no session model");
+	const { history, hash, sessionId, cwd, busy } = state;
+	const { attempts } = generation;
 	const settings = await storage(async () => {
 		const db = await database();
 		try { return db.prepare("SELECT id FROM afterwords WHERE session_id = ? AND context_hash = ?").get(sessionId, hash) ? undefined : readSettings(db); }
 		finally { db.close(); }
 	});
 	if (!settings) return;
-	// An excluded session model never writes its own note: without a usable fallback, none is saved.
-	let writer = model;
-	let fallbackFor: string | null = null;
-	if (settings.excluded_model === modelKey(model)) {
-		const fallback = settings.fallback_model === modelKey(model) ? undefined : ctx.modelRegistry.getAll().find((candidate) => isPhysical(candidate) && modelKey(candidate) === settings.fallback_model);
-		if (!fallback || !ctx.modelRegistry.hasConfiguredAuth(fallback)) throw new Failure("fallback model unavailable");
-		writer = fallback;
-		fallbackFor = modelKey(model);
+	// Resolve Current from the trigger snapshot, not a later chat or a shortening retry.
+	const followChat = settings.model === CURRENT;
+	const selected = lessonModel(ctx, settings.model, state.model);
+	const requested = followChat ? state.thinking : settings.thinking;
+	generation.settings = { model: selected ? modelKey(selected.writer) : settings.model, thinking: requested };
+	const thinking = selected?.levels.find((level) => level === requested);
+	if (!selected || !thinking) throw new Failure("lesson model or thinking unavailable");
+	// Anthropic can opt into server-side model substitution. Never change the chat's registry entry.
+	let { writer } = selected;
+	if (writer.compat && "allowedFallbackModels" in writer.compat) {
+		writer = { ...writer, compat: { ...writer.compat, allowedFallbackModels: [] } };
 	}
-	// Repeat the session's own request plus one question, so providers can reuse its prompt cache
-	// (a fallback model cannot).
 	// The request never enters the session. Continuation state and Codex's per-session WebSocket
 	// (SSE still sends the session's cache key) stay with the real conversation.
-	let messages: Message[] = [...history, { role: "user", content: INSTRUCTION, timestamp: Date.now() }];
-	const options: SimpleStreamOptions = { reasoning: thinkingLevel === "off" ? undefined : thinkingLevel, thinkingBudgets, sessionId, disableContinuation: true, transport: "sse" };
+	// Codex can use the first historical effort as the request baseline, overriding reasoning.
+	const messagesForLesson = history.map((message) => message.role === "assistant" && message.providerThinkingLevel !== undefined
+		? { ...message, providerThinkingLevel: undefined } : message);
+	let messages: Message[] = [...messagesForLesson, { role: "user", content: INSTRUCTION, timestamp: Date.now() }];
+	const options: SimpleStreamOptions = { reasoning: thinking === "off" ? undefined : thinking, sessionId, disableContinuation: true, transport: "sse" };
+	if (followChat) options.thinkingBudgets = state.thinkingBudgets;
 	let result, author, note: string;
 	while (true) {
 		check(); // Never start a request whose result could not be saved.
-		// A request with the session's ID can replace a running turn's request (Claude Code bridge).
+		// A running turn takes precedence over the lesson request.
 		// Checked before each request: nothing awaits between this and sending it.
 		if (busy || !ctx.isIdle()) throw new Failure("agent busy");
-		if (!attempts.length) onGenerating(fallbackFor === null ? undefined : modelKey(writer));
+		if (!attempts.length) onGenerating(generation.settings);
 		const attempt: Attempt = { started: performance.now() };
 		attempts.push(attempt);
 		// A shortening request carries the note, which a provider error may echo: keep its detail out of the log.
@@ -201,8 +244,8 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 		try {
 			db.exec("BEGIN IMMEDIATE"); // Never wait for locks during shutdown.
 			check();
-			const inserted = db.prepare("INSERT OR IGNORE INTO afterwords (session_id, context_hash, task_id, reason, cwd, model, fallback_for, thinking_level, cost, created_at, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-				.run(sessionId, hash, taskId ?? null, reason, cwd, `${author.provider ?? writer.provider}/${author.responseModel ?? author.model ?? writer.id}`, fallbackFor, thinkingLevel, totalCost(attempts), new Date().toISOString(), note);
+			const inserted = db.prepare("INSERT OR IGNORE INTO afterwords (session_id, context_hash, task_id, reason, cwd, model, thinking_level, cost, created_at, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+				.run(sessionId, hash, taskId ?? null, reason, cwd, `${author.provider ?? writer.provider}/${author.responseModel ?? author.model ?? writer.id}`, thinking, totalCost(attempts), new Date().toISOString(), note);
 			check();
 			db.exec("COMMIT");
 			return inserted.changes ? note : undefined;
@@ -214,7 +257,7 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 }
 
 /** Pi's settings submenu: a titled, type-to-filter select list. */
-function modelPicker(theme: Theme, keybindings: Keybindings, title: string, description: string, options: string[], current: string, onSelect: (value: string) => void, onCancel: () => void): Component {
+function settingPicker(theme: Theme, keybindings: Keybindings, title: string, description: string, options: string[], current: string, onSelect: (value: string) => void, onCancel: () => void): Component {
 	const search = new Input();
 	let list: SelectList;
 	const filter = (preselect?: string) => {
@@ -251,70 +294,109 @@ type Custom = Parameters<Parameters<ExtensionContext["ui"]["custom"]>[0]>;
 type Theme = Custom[1];
 type Keybindings = Custom[2];
 
-async function configure(ctx: ExtensionContext): Promise<void> {
-	let settings: Settings;
+async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+	let db: Database | undefined;
 	try {
-		const db = await database();
-		try { settings = readSettings(db); }
-		finally { db.close(); }
-	} catch {
-		ctx.ui.notify("Afterword settings could not be read.", "error");
-		return;
-	}
-	const available = ctx.modelRegistry.getAvailable();
-	const virtual = new Set(available.filter((model) => !isPhysical(model)).map(modelKey));
-	const models = { excluded_model: available, fallback_model: available.filter(isPhysical) };
-	await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
-		const item = (id: typeof SETTINGS[number], other: typeof SETTINGS[number], label: string, description: string): SettingItem => ({
-			id, label, description, currentValue: settings[id] ?? NO_MODEL,
-			// A model cannot be its own fallback. A saved model that is no longer available stays selectable.
-			submenu: (current, close) => modelPicker(theme, keybindings, label, description,
-				[NO_MODEL, ...new Set([...(settings[id] && !(id === "fallback_model" && virtual.has(settings[id])) ? [settings[id]] : []), ...models[id].map(modelKey).sort()])].filter((model) => model === NO_MODEL || model !== settings[other]), current, close, () => close()),
-		});
-		const list = new SettingsList([
-			item("excluded_model", "fallback_model", "Excluded model", "Sessions on this model do not write their own afterword"),
-			item("fallback_model", "excluded_model", "Fallback model", "Writes the afterword instead: it receives the whole session, without the prompt cache"),
-		], 10, getSettingsListTheme(), (id, value) => {
-			const key = id as typeof SETTINGS[number];
-			const previous = settings[key];
-			database().then((db) => {
+		db = await database();
+		const storage = db;
+		let settings = readSettings(storage);
+		const models = ctx.modelRegistry.getAvailable().filter((model) => levels(model).length).map(modelKey).sort();
+		const choices = (key: string) => lessonModel(ctx, key, ctx.model)?.levels ?? [];
+		await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
+			const header = new Text("", 1, 0);
+			const thinkingItem: SettingItem = { id: "thinking", label: "Thinking", currentValue: settings.thinking };
+			const pickThinking: SettingItem["submenu"] = (current, close) => {
+				const supported = choices(settings.model);
+				return settingPicker(theme, keybindings, "Lesson thinking", supported.length ? settings.model : "Choose an available model first.",
+					supported, current, close, () => close());
+			};
+			const list = new SettingsList([
+				{
+					id: "model", label: "Model", currentValue: settings.model,
+					description: "Current follows each chat's model and thinking. The selected provider receives the full context.",
+					submenu: (_, close) => {
+						// Keep Current beside the saved choice even in catalogs with hundreds of models.
+						const options = models.filter((key) => key !== settings.model);
+						if (models.includes(settings.model)) options.unshift(settings.model);
+						options.unshift(CURRENT);
+						return settingPicker(theme, keybindings, "Lesson model",
+							"Current follows the chat model and thinking level. A fixed model receives every session's full context.",
+							options, settings.model, close, () => close());
+					},
+				},
+				thinkingItem,
+				{
+					id: "reset", label: "Reset to defaults", currentValue: "", values: [""],
+					description: `Restore ${DEFAULTS.model} with ${DEFAULTS.thinking} thinking.`,
+				},
+			], 3, getSettingsListTheme(), (id, value) => {
+				let next: LessonSettings;
+				if (id === "model" && value === CURRENT) next = { model: CURRENT, thinking: CURRENT };
+				else if (id === "model") {
+					const supported = choices(value);
+					const thinking = supported.find((level) => level === settings.thinking) ??
+						supported.find((level) => level === DEFAULTS.thinking) ?? supported[0];
+					if (!thinking) {
+						update();
+						ctx.ui.notify("Lesson model unavailable.", "error");
+						return;
+					}
+					next = { model: value, thinking };
+				} else if (id === "thinking") next = { ...settings, thinking: value };
+				else next = DEFAULTS;
 				try {
-					if (value === NO_MODEL) db.prepare("DELETE FROM settings WHERE key = ?").run(key);
-					else db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(key, value);
-				} finally { db.close(); }
-			}).catch(() => {
-				settings[key] = previous;
-				list.updateValue(key, previous ?? NO_MODEL);
-				ctx.ui.notify("Afterword setting could not be saved.", "error");
+					const result = saveSettings(storage, settings, next);
+					settings = result.settings;
+					if (result.stale) ctx.ui.notify("Afterword settings changed in another session. Check the new values and try again.", "warning");
+				} catch {
+					ctx.ui.notify("Afterword settings could not be saved.", "error");
+				}
+				update();
+			}, () => done());
+			const update = () => {
+				const followChat = settings.model === CURRENT;
+				const thinking = followChat ? pi.getThinkingLevel() : settings.thinking;
+				const available = choices(settings.model).some((level) => level === thinking);
+				const status = available ? theme.fg("muted", " · Changes save immediately") : theme.fg("warning", " · Unavailable — lessons will be skipped");
+				header.setText(theme.bold(theme.fg("accent", "Afterword settings")) + status);
+				thinkingItem.description = followChat ? "Follows the chat. Choose a fixed model to set thinking separately." :
+					"Applies to lessons and shortening retries, independently of chat settings.";
+				thinkingItem.submenu = followChat ? undefined : pickThinking;
+				list.updateValue("model", followChat && ctx.model ? `${CURRENT} (${modelKey(ctx.model)})` : settings.model);
+				list.updateValue("thinking", followChat ? `${CURRENT} (${thinking})` : thinking);
 				tui.requestRender();
+			};
+			const container = new Container();
+			container.addChild(new DynamicBorder());
+			container.addChild(new Spacer(1));
+			container.addChild(header);
+			container.addChild(new Spacer(1));
+			container.addChild(list);
+			container.addChild(new DynamicBorder());
+			update();
+			return Object.assign(container, {
+				capturesViewportInput: list.capturesViewportInput,
+				handleInput(data: string) {
+					list.handleInput(data);
+					tui.requestRender();
+				},
 			});
-			if (value === NO_MODEL) delete settings[key];
-			else settings[key] = value;
-		}, () => done());
-		const container = new Container();
-		container.addChild(new DynamicBorder());
-		container.addChild(list);
-		container.addChild(new DynamicBorder());
-		return Object.assign(container, {
-			capturesViewportInput: list.capturesViewportInput,
-			handleInput(data: string) {
-				list.handleInput(data);
-				tui.requestRender();
-			},
 		});
-	});
+	} catch {
+		ctx.ui.notify("Afterword settings could not be opened.", "error");
+	} finally { db?.close(); }
 }
 
 export default function (pi: ExtensionAPI): void {
 	if (process.env.PI_DELEGATE_CHILD === "1" || process.env.PI_REVIEW_WRAPPER_ACTIVE === "1") return;
 	pi.registerCommand("pi-afterword", {
-		description: "Browse saved afterword messages; `settings` sets the excluded and fallback models",
+		description: "Browse saved afterwords; `settings` sets the lesson model and thinking level",
 		handler: async (args, ctx) => {
 			if (ctx.mode !== "tui") {
 				ctx.ui.notify("/pi-afterword requires interactive mode.", "error");
 				return;
 			}
-			if (args.trim() === "settings") return configure(ctx);
+			if (args.trim() === "settings") return showSettings(pi, ctx);
 			let notes;
 			let reviewed = 0; // Notes up to this ID have been reviewed; 0 means none.
 			try {
@@ -422,7 +504,7 @@ export default function (pi: ExtensionAPI): void {
 				});
 				if (index === undefined) return;
 				if (index === "settings") {
-					await configure(ctx);
+					await showSettings(pi, ctx);
 					continue;
 				}
 				if (index === "reviewed") {
@@ -532,8 +614,8 @@ export default function (pi: ExtensionAPI): void {
 			if (quitting() && !process.stdin.isRaw) console.log(message);
 			else ctx.ui.notify(message, "info");
 		};
-		const attempts: Attempt[] = [];
-		let fallback: string | undefined;
+		const generation: Generation = { attempts: [] };
+		const { attempts } = generation;
 		// Session-file diagnostics only: custom entries never reach the model or the conversation hash.
 		let logged = false;
 		const log = (outcome: string, failure?: Failure) => {
@@ -541,27 +623,26 @@ export default function (pi: ExtensionAPI): void {
 			logged = true;
 			try {
 				pi.appendEntry("pi-afterword", {
-					outcome, trigger: reason, taskId, model: state.model && modelKey(state.model), fallback,
+					outcome, trigger: reason, taskId, model: state.model && modelKey(state.model), writer: generation.settings?.model, thinkingLevel: generation.settings?.thinking,
 					ms: Math.round(performance.now() - deadline + DEADLINE_MS), failure: failure?.category, detail: failure?.detail,
 					// An interrupted request is still pending: report its elapsed time so far.
 					attempts: attempts.map(({ started, ms, ...rest }) => ({ ms: ms ?? Math.round(performance.now() - started), ...rest })),
 				});
 			} catch { /* The session may already be closed or replaced. */ }
 		};
-		const work = Promise.race([record(ctx, state, reason, taskId, signal, deadline, attempts, (model) => {
-			fallback = model;
+		const work = Promise.race([record(ctx, state, reason, taskId, signal, deadline, generation, (settings) => {
 			if (state.showProgress && process.stdout.isTTY && (!progress || progress === "agent")) {
 				const busy = () => process.stdout.write("\x1b]9;4;3\x1b\\");
 				busy();
 				progress = setInterval(busy, process.env.KITTY_WINDOW_ID ? 125 : 1000);
 				progress.unref();
 			}
-			notify(model ? `Generating afterword with fallback model ${model}…` : "Generating afterword…");
+			notify(`Generating afterword with ${settings.model} (${settings.thinking})…`);
 		}), interrupted])
 			.then((note) => {
 				if (attempts.length) log(note ? "saved" : "duplicate");
 				if (!note) return;
-				const message = `Afterword saved (${fallback ? `fallback model ${fallback}, ` : ""}cost ${formatCost(totalCost(attempts))}):\n${note}`;
+				const message = `Afterword saved (cost ${formatCost(totalCost(attempts))}):\n${note}`;
 				if (shuttingDown === "new" || source?.reason === "new") {
 					const file = ctx.sessionManager.getSessionFile();
 					const notices = newSessionNotices.get(file) ?? [];

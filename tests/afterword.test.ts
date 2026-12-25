@@ -328,6 +328,9 @@ test("startup count is UI-only, read-only, and limited to interactive launches",
 });
 
 // Real Pi projection and SQLite, deterministic provider only.
+const sol = { provider: "openai-codex", id: "gpt-6.2-sol", api: "openai-codex-responses", reasoning: true };
+const generating = "Generating afterword with openai-codex/gpt-6.2-sol (medium)…";
+
 test("afterwords survive Done and quit once, reject invalid output, and cannot save after timeout", async (t) => {
 	const temp = mkdtempSync("/tmp/pi-afterword-test-");
 	const previous = process.env.PI_CODING_AGENT_DIR;
@@ -384,15 +387,15 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 	const ctx = {
 		mode: "tui", hasUI: true, cwd: temp, sessionManager: session, isIdle: () => idle,
 		model: { provider: "test", id: "afterword", contextWindow: 32768, reasoning: true },
-		modelRegistry: { streamSimple(model: unknown, context: any, options: any) {
+		modelRegistry: { find: () => sol, hasConfiguredAuth: () => true, streamSimple(model: unknown, context: any, options: any) {
 			calls++;
-			assert.equal(model, ctx.model);
+			assert.equal(model, sol, "Every request, including shortening, uses Sol");
 			requests.push(context.messages);
 			assert.ok(options.signal instanceof AbortSignal);
 			signals.push(options.signal);
 			const { signal: _signal, ...rest } = options;
-			assert.deepEqual(rest, { reasoning: thinking === "off" ? undefined : thinking, thinkingBudgets: settings.thinkingBudgets,
-				sessionId: session.getSessionId(), disableContinuation: true, transport: "sse" }, "Session settings for cache reuse; no output cap or cache opt-out");
+			assert.deepEqual(rest, { reasoning: "medium",
+				sessionId: session.getSessionId(), disableContinuation: true, transport: "sse" }, "Fixed effort independent of the session; no output cap or cache opt-out");
 			if (/^That lesson has \d+ words; the limit is 30\. Rewrite it in at most \d+ words/.test(context.messages.at(-1).content)) {
 				assert.deepEqual(context.messages.slice(0, -2), requests.at(-2), "Shortening continues the same conversation");
 				assert.equal(context.messages.at(-2).role, "assistant");
@@ -456,7 +459,7 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		const completing = done(pinoteLifetime.signal);
 		for (let i = 0; i < 100 && !finishDone; i++) await nextTick();
 		assert.equal(typeof finishDone, "function");
-		assert.deepEqual(notices.splice(0), ["Generating afterword…"]);
+		assert.deepEqual(notices.splice(0), [generating]);
 		assert.deepEqual(terminal, []);
 		assert.deepEqual(progress, [busy]);
 		t.mock.timers.tick(125);
@@ -478,8 +481,10 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		assert.equal(saved[0].task_id, 381);
 		assert.equal(saved[0].reason, "done");
 		assert.equal(saved[0].session_id, session.getSessionId());
-		assert.equal(saved[0].model, "test/afterword");
-		assert.equal(saved[0].thinking_level, "high", "The session's thinking level");
+		assert.equal(saved[0].model, "openai-codex/gpt-6.2-sol");
+		assert.equal(saved[0].thinking_level, "medium", "Ignore high session thinking");
+		assert.equal(saved[0].fallback_for, null);
+		assert.partialDeepStrictEqual(logs.at(-1), { model: "test/afterword", writer: "openai-codex/gpt-6.2-sol", thinkingLevel: "medium" });
 		assert.equal(saved[0].cost, 0.0028);
 		assert.deepEqual(logs.at(-1).attempts.map((attempt: any) => attempt.usage), [usage], "Diagnostics record token usage and cost");
 		assert.equal(statSync(path).mode & 0o777, 0o600);
@@ -504,17 +509,17 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		assert.equal(saved[1].reason, "new");
 		assert.deepEqual(progress.splice(0), [busy, clear]);
 		assert.equal(saved[1].session_id, session.getSessionId());
-		assert.equal(saved[1].thinking_level, "off");
+		assert.equal(saved[1].thinking_level, "medium", "Ignore disabled session thinking");
 		assert.equal(saved[1].task_id, null);
 		afterword(pi); // /new binds a fresh extension instance before showing the note.
 		await handlers.get("session_start")!({ reason: "new", previousSessionFile: session.getSessionFile() }, ctx);
-		assert.deepEqual(notices.splice(0), ["Generating afterword…", `Afterword saved (cost $0.0028):\n${saved[1].note}`]);
+		assert.deepEqual(notices.splice(0), [generating, `Afterword saved (cost $0.0028):\n${saved[1].note}`]);
 		append("invalid response");
 		note = Array(31).fill("word").join(" ");
 		await done();
 		assert.deepEqual(progress.splice(0), [busy, clear], "Retries share one indicator even on failure");
 		assert.equal(rows().length, 2, "Overlong text is rejected, not silently cut");
-		assert.deepEqual(notices.splice(0), ["Generating afterword…", "Afterword was not saved (note too long). Task completion will continue."]);
+		assert.deepEqual(notices.splice(0), [generating, "Afterword was not saved (note too long). Task completion will continue."]);
 		assert.deepEqual(requests.slice(-3).map((request) => request.at(-1).content.match(/^That lesson has 31 words; the limit is 30\. Rewrite it in at most (\d+) words/)?.[1]),
 			[undefined, "20", "15"], "Two shortening retries asking for fewer words, then give up");
 		assert.partialDeepStrictEqual(logs.at(-1), { outcome: "failed", trigger: "done", taskId: 381, model: "test/afterword", failure: "note too long" });
@@ -691,13 +696,12 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		session.appendCompaction("Verified queue isolation; remaining checks pending.", keep, 1000);
 		assert.deepEqual(session.buildSessionProjection().messages.map((message: any) => message.role), ["system", "compactionSummary", "user"], "Compaction keeps the prompt checkpoint");
 		note = "Queue isolation was verified before compaction; finish the remaining checks.";
-		thinking = "medium";
-		provider = async () => ({ ...result(), provider: "physical", model: "routed-alias", responseModel: "resolved-model", thinkingLevel: "low" });
+		provider = async () => ({ ...result(), provider: sol.provider, model: sol.id, responseModel: "gpt-6.2-sol-2026-12-01" });
 		await handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
 		assert.equal(rows().length, 3, "Compacted-away assistant messages still support an afterword");
-		assert.equal(rows()[2].model, "physical/resolved-model", "Prefer the provider-reported generating model over the routed alias");
-		assert.equal(rows()[2].thinking_level, "medium", "The session's level, not one reported by the provider");
-		assert.deepEqual(terminal, ["Generating afterword…", `Afterword saved (cost $0.0028):\n${rows()[2].note}`]);
+		assert.equal(rows()[2].model, "openai-codex/gpt-6.2-sol-2026-12-01", "Preserve the provider-reported model version");
+		assert.equal(rows()[2].thinking_level, "medium", "Store the requested lesson level");
+		assert.deepEqual(terminal, [generating, `Afterword saved (cost $0.0028):\n${rows()[2].note}`]);
 		await handlers.get("session_start")!({ reason: "reload" }, ctx);
 		await handlers.get("session_shutdown")!({ reason: "reload" }, ctx);
 		await handlers.get("session_start")!({ reason: "startup" }, { ...ctx, mode: "rpc" });
@@ -710,8 +714,66 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 	}
 });
 
-test("an excluded session model leaves the note to the configured fallback, or to nobody", async (t) => {
-	const temp = mkdtempSync("/tmp/pi-afterword-fallback-test-");
+test("Codex payloads start at medium even after a Sol High chat", async (t) => {
+	const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-codex-responses");
+	const temp = mkdtempSync("/tmp/pi-afterword-effort-");
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = temp;
+	t.after(() => {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		rmSync(temp, { recursive: true, force: true });
+	});
+	const session = SessionManager.inMemory(temp);
+	const model = { ...sol, input: ["text"], baseUrl: "https://example.invalid", compat: { supportsMidConvoEffort: true } };
+	const reply = (text: string, effort: string) => ({
+		role: "assistant", model: sol.id, provider: sol.provider, api: sol.api, providerThinkingLevel: effort,
+		content: [{ type: "text", text }], stopReason: "stop", timestamp: Date.now(), usage: { totalTokens: 30 },
+	});
+	for (let i = 0; i < 10; i++) {
+		session.appendMessage({ role: "user", content: `Step ${i}`, timestamp: Date.now() });
+		session.appendMessage(reply("Checked", "high"));
+	}
+	const before = structuredClone(session.buildSessionProjection().messages);
+	const handlers = new Map<string, Function>();
+	afterword({
+		registerCommand: () => {},
+		on: (event: string, handler: Function) => handlers.set(event, handler),
+		getSettings: () => ({}), getThinkingLevel: () => "high", appendEntry: () => {},
+	});
+	// Exercise Pi's real Codex serializer but stop before any network request.
+	const apiKey = `test.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test" } }))}.test`;
+	const payloads: any[] = [];
+	const efforts: string[] = [];
+	const ctx = {
+		mode: "tui", model, cwd: temp, sessionManager: session, isIdle: () => true, ui: { notify() {} },
+		modelRegistry: {
+			find: () => model, hasConfiguredAuth: () => true,
+			streamSimple: (writer: any, context: any, options: any) => ({
+				result: async () => {
+					for (const message of context.messages) if (message.providerThinkingLevel) efforts.push(message.providerThinkingLevel);
+					await streamSimple(writer, context, { ...options, apiKey, onPayload(body: any) {
+						payloads.push(body);
+						throw new Error("offline payload check");
+					} }).result();
+					return reply(payloads.length === 1 ? "long ".repeat(31) : "Shortened lesson.", "medium");
+				},
+			}),
+		},
+	};
+	await handlers.get("session_shutdown")!({ reason: "new" }, ctx);
+	assert.equal(payloads.length, 2, "Initial request and shortening");
+	for (const body of payloads) {
+		assert.equal(body.model, sol.id);
+		assert.equal(body.reasoning.effort, "medium");
+		assert.ok(!body.input.some((item: any) => item.type === "configuration_update" && item.reasoning?.effort !== "medium"));
+	}
+	assert.ok(!efforts.includes("high"), "Do not replay historical Sol High metadata");
+	assert.deepEqual(session.buildSessionProjection().messages, before, "Preserve the original Sol High session");
+});
+
+test("global model and thinking settings default to Sol Medium, ignore legacy routing and never fall back", async (t) => {
+	const temp = mkdtempSync("/tmp/pi-afterword-settings-test-");
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = temp;
 	const terminal: string[] = [];
@@ -721,13 +783,14 @@ test("an excluded session model leaves the note to the configured fallback, or t
 	const handlers = new Map<string, Function>();
 	const logs: any[] = [];
 	let command: any;
+	let chatThinking = "off";
 	afterword({
 		registerCommand: (_name: string, definition: any) => { command = definition; },
 		on: (event: string, handler: Function) => handlers.set(event, handler),
 		events: { on: () => () => {} },
 		appendEntry: (_type: string, data: any) => logs.push(data),
-		getThinkingLevel: () => "off",
-		getSettings: () => ({}),
+		getThinkingLevel: () => chatThinking,
+		getSettings: () => ({ thinkingBudgets: { high: 4096 } }),
 	});
 	const session = SessionManager.inMemory(temp);
 	const append = (text: string) => {
@@ -735,19 +798,34 @@ test("an excluded session model leaves the note to the configured fallback, or t
 		session.appendMessage({ role: "assistant", content: [{ type: "text", text: `Verified ${text}` }], timestamp: Date.now(), stopReason: "stop" });
 	};
 	for (let i = 0; i < 10; i++) append(`step ${i}`);
-	const models: any[] = [{ provider: "test", id: "excluded" }, { provider: "auto", id: "router", api: "pi-virtual" }, { provider: "other", id: "vendor/writer" }, { provider: "test", id: "spare" }];
-	const [excluded, router, writer, spare] = models;
+	let available: (typeof sol & { thinkingLevelMap?: { medium: string } }) | undefined = sol;
+	const other = { provider: "other", id: "vendor/writer", api: "anthropic-messages", reasoning: true,
+		compat: { allowedFallbackModels: [{ provider: "other", model: "substitute" }] },
+		thinkingLevelMap: { off: null, minimal: null, medium: null } };
+	const plain = { provider: "test", id: "plain", api: "openai-completions", reasoning: false };
+	const router = { provider: "auto", id: "router", api: "pi-virtual", reasoning: true };
+	const gateways = ["auto", "openrouter/auto"].map((id) => ({ provider: "openrouter", id, api: "openai-completions", reasoning: true }));
 	let authenticated = true;
+	let otherEnabled = true;
+	let shorten = false;
+	const budgets: unknown[] = [];
 	const writers: unknown[] = [];
 	const screens: string[] = [];
 	let keys: string[] = [];
 	const ctx: any = {
-		mode: "tui", hasUI: true, cwd: temp, sessionManager: session, isIdle: () => true, model: excluded,
+		mode: "tui", hasUI: true, cwd: temp, sessionManager: session, isIdle: () => true, model: { provider: "test", id: "chat" },
 		modelRegistry: {
-			getAll: () => models, getAvailable: () => models, hasConfiguredAuth: () => authenticated,
-			streamSimple(model: unknown) {
-				writers.push(model);
-				return { result: async () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Fallback models write the note." }], usage: { cost: { total: 0.01 } } }) };
+			getAvailable: () => [sol, other, plain, router, ...gateways],
+			find(provider: string, id: string) {
+				return [available, other, plain, router, ...gateways].find((model) => model?.provider === provider && model.id === id);
+			},
+			hasConfiguredAuth: (model: unknown) => model === other ? otherEnabled : authenticated,
+			streamSimple(model: unknown, _context: unknown, options: any) {
+				writers.push([model, options.reasoning]);
+				budgets.push(options.thinkingBudgets);
+				const text = shorten ? "long ".repeat(31) : "Keep lessons independent of chat settings.";
+				shorten = false;
+				return { result: async () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }], usage: { cost: { total: 0.01 } } }) };
 			},
 		},
 		ui: {
@@ -772,56 +850,175 @@ test("an excluded session model leaves the note to the configured fallback, or t
 	const db = () => new DatabaseSync(join(temp, "afterword", "afterword.db"));
 	const query = (sql: string) => { const handle = db(); try { return handle.prepare(sql).all(); } finally { handle.close(); } };
 	try {
-		// Excluded: filter to the one match. Fallback: the excluded model is not offered, so the first model is the writer.
-		keys = ["\r", ..."excl", "\r", "\x1b[B", "\r", "\x1b[B", "\r", "\x1b"];
+		keys = ["\x1b"];
 		await command.handler(" settings ", ctx);
-		await nextTick();
-		assert.match(screens[0], /Excluded model\s+none/);
-		assert.match(screens[1], /Type to filter/);
-		assert.match(screens[1], /auto\/router/);
-		assert.match(screens[5], /test\/excluded/);
-		assert.doesNotMatch(screens[5], /test\/spare|vendor\/writer/);
-		assert.match(screens[8], /other\/vendor\/writer/);
-		assert.doesNotMatch(screens[8].split("Fallback model").at(-1)!, /test\/excluded|auto\/router/);
-		assert.deepEqual(query("SELECT key, value FROM settings ORDER BY key").map((row) => ({ ...row })),
-			[{ key: "excluded_model", value: "test/excluded" }, { key: "fallback_model", value: "other/vendor/writer" }]);
+		assert.match(screens[0], /Model\s+openai-codex\/gpt-6.2-sol/);
+		assert.match(screens[0], /Thinking\s+medium/);
+		assert.match(screens[0], /Reset to defaults/);
+		assert.doesNotMatch(screens[0], /Excluded model|Fallback model/);
+		assert.deepEqual(query("SELECT * FROM settings"), [], "Opening settings does not persist defaults");
 
+		const handle = db();
+		try {
+			handle.exec("INSERT INTO settings VALUES ('excluded_model', 'test/chat'), ('fallback_model', 'test/old')");
+		} finally { handle.close(); }
 		await quit();
-		assert.deepEqual(writers, [writer]);
-		assert.deepEqual(terminal.splice(0), ["Generating afterword with fallback model other/vendor/writer…",
-			"Afterword saved (fallback model other/vendor/writer, cost $0.0100):\nFallback models write the note."]);
-		assert.partialDeepStrictEqual(query("SELECT model, fallback_for FROM afterwords")[0], { model: "other/vendor/writer", fallback_for: "test/excluded" });
-		assert.partialDeepStrictEqual(logs.at(-1), { outcome: "saved", model: "test/excluded", fallback: "other/vendor/writer" });
+		assert.deepEqual(writers, [[sol, "medium"]]);
+		assert.deepEqual(terminal.splice(0), [generating, "Afterword saved (cost $0.0100):\nKeep lessons independent of chat settings."]);
+		assert.partialDeepStrictEqual(query("SELECT * FROM afterwords")[0], { model: "openai-codex/gpt-6.2-sol", fallback_for: null, thinking_level: "medium" });
 
-		keys = ["\r", "\x1b", "\x1b"];
+		// A historical fallback still appears in both the list and detail view.
+		const legacy = db();
+		try { legacy.exec("UPDATE afterwords SET model = 'test/old', fallback_for = 'test/chat'"); }
+		finally { legacy.close(); }
+		authenticated = false;
+		keys = ["s", "\x1b", "\r", "\x1b", "\x1b"];
 		await command.handler("", ctx);
-		assert.match(screens.at(-3)!, /#1 · .* · other\/vendor\/writer \(fallback for test\/excluded\) · thinking: off/);
-		assert.match(screens.at(-3)!, /s settings/);
-		assert.match(screens.at(-2)!, /Afterword #1 · [\s\S]*other\/vendor\/writer \(fallback for test\/excluded\)/);
+		assert.match(screens[1], /s settings/);
+		assert.match(screens[2], /Unavailable/);
+		assert.match(screens[3], /test\/old \(fallback for test\/chat\)/);
+		assert.match(screens[4], /Afterword #1 · [\s\S]*test\/old \(fallback for test\/chat\)/);
 		assert.deepEqual(keys, []);
 
-		// The excluded model never writes, even when its fallback cannot.
 		append("more");
-		authenticated = false;
-		await quit();
-		assert.equal(writers.length, 1);
-		assert.deepEqual(errors, ["pi-afterword: note was not saved (fallback model unavailable)."]);
-		assert.partialDeepStrictEqual(logs.at(-1), { outcome: "failed", failure: "fallback model unavailable", attempts: [] });
-
-		// A virtual model could route the request back to the excluded model.
+		await quit(); // No credentials
 		authenticated = true;
-		const handle = db();
-		try { handle.prepare("UPDATE settings SET value = 'auto/router' WHERE key = 'fallback_model'").run(); } finally { handle.close(); }
+		available = undefined;
 		await quit();
-		assert.equal(writers.length, 1);
-		assert.equal(errors.length, 2);
-		assert.ok(router);
+		available = { ...sol, api: "pi-virtual" };
+		await quit();
+		available = { ...sol, reasoning: false };
+		await quit();
+		available = { ...sol, thinkingLevelMap: { medium: "high" } };
+		await quit();
+		assert.deepEqual(writers, [[sol, "medium"]]);
+		assert.deepEqual(errors, Array(5).fill("pi-afterword: note was not saved (lesson model or thinking unavailable)."));
+		assert.partialDeepStrictEqual(logs.at(-1), { outcome: "failed", failure: "lesson model or thinking unavailable", attempts: [] });
+		assert.equal(query("SELECT * FROM afterwords").length, 1);
 
-		// Other session models keep writing their own notes.
-		ctx.model = spare;
+		available = sol;
+		ctx.model = undefined;
 		await quit();
-		assert.deepEqual(writers, [writer, spare]);
-		assert.partialDeepStrictEqual(query("SELECT model, fallback_for FROM afterwords ORDER BY id")[1], { model: "test/spare", fallback_for: null });
+		assert.deepEqual(writers, [[sol, "medium"], [sol, "medium"]], "No current session model is needed");
+
+		const esc = "\x1b", enter = "\r", down = "\x1b[B";
+		const edit = async (...inputs: string[]) => {
+			keys = [...inputs, esc];
+			screens.length = 0;
+			await command.handler("settings", ctx);
+			assert.deepEqual(keys, []);
+			return screens.at(-1)!;
+		};
+		let view = await edit(enter, ..."writer", enter, down, enter, down, enter);
+		assert.match(screens[1], /other\/vendor\/writer/);
+		assert.doesNotMatch(screens[1], /auto\/router|openrouter\/auto/);
+		assert.doesNotMatch(screens[7], /test\/plain|openai-codex/);
+		assert.match(screens.at(-3)!, /low[\s\S]*high/);
+		assert.doesNotMatch(screens.at(-3)!, /medium|minimal|off/);
+		assert.match(view, /Model\s+other\/vendor\/writer/);
+		assert.match(view, /Thinking\s+high/);
+		assert.match(await edit(enter, ..."plain", esc), /Thinking\s+high/, "Cancel preserves both saved settings");
+
+		const second = SessionManager.inMemory(temp);
+		for (let i = 0; i < 10; i++) second.appendMessage({ role: "assistant", content: [{ type: "text", text: `More work ${i}` }], timestamp: Date.now(), stopReason: "stop" });
+		ctx.sessionManager = second;
+		otherEnabled = false;
+		await quit();
+		assert.equal(writers.length, 2, "Missing credentials never redirect even to available Sol");
+		assert.partialDeepStrictEqual(logs.at(-1), { writer: "other/vendor/writer", thinkingLevel: "high", attempts: [] });
+		otherEnabled = true;
+		shorten = true;
+		await quit();
+		const direct = { ...other, compat: { allowedFallbackModels: [] } };
+		assert.deepEqual(writers.slice(2), [[direct, "high"], [direct, "high"]], "Generation and shortening disable provider fallback");
+		assert.equal(other.compat.allowedFallbackModels.length, 1, "Leave the original chat model untouched");
+		assert.partialDeepStrictEqual(query("SELECT * FROM afterwords ORDER BY id DESC")[0], { model: "other/vendor/writer", thinking_level: "high" });
+
+		view = await edit(enter, ..."plain", enter);
+		assert.match(view, /Thinking\s+off/);
+		second.appendMessage({ role: "user", content: "One more check", timestamp: Date.now() });
+		await quit();
+		assert.deepEqual(writers.at(-1), [plain, undefined]);
+		assert.equal(query("SELECT * FROM afterwords ORDER BY id DESC")[0].thinking_level, "off");
+
+		await edit(down, down, enter);
+		view = await edit();
+		assert.match(view, /Model\s+openai-codex\/gpt-6.2-sol/);
+		assert.match(view, /Thinking\s+medium/);
+		second.appendMessage({ role: "user", content: "After reset", timestamp: Date.now() });
+		await quit();
+		assert.deepEqual(writers.at(-1), [sol, "medium"]);
+
+		ctx.model = other;
+		chatThinking = "high";
+		view = await edit(enter, "\x1b[A", enter, down, enter);
+		assert.match(screens[1], /Current\s+→ openai-codex\/gpt-6.2-sol/, "Current is directly above the saved model");
+		assert.match(view, /Model\s+Current \(other\/vendor\/writer\)/);
+		assert.match(view, /Thinking\s+Current \(high\)/);
+		assert.match(view, /Choose a fixed model/, "Thinking cannot be independently changed in Current mode");
+		assert.deepEqual(query("SELECT value FROM settings WHERE key IN ('lesson_model', 'lesson_thinking')").map((row) => row.value), ["Current", "Current"]);
+
+		second.appendMessage({ role: "user", content: "Current mode", timestamp: Date.now() });
+		shorten = true;
+		await handlers.get("session_start")!({ reason: "reload" }, ctx);
+		const pending = handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
+		ctx.model = plain;
+		chatThinking = "off";
+		await pending;
+		assert.deepEqual(writers.slice(-2), [[direct, "high"], [direct, "high"]], "Use the chat at trigger time, including for shortening");
+		assert.deepEqual(budgets.slice(-2), [{ high: 4096 }, { high: 4096 }]);
+		assert.partialDeepStrictEqual(logs.at(-1), { writer: "other/vendor/writer", thinkingLevel: "high" });
+		assert.partialDeepStrictEqual(query("SELECT * FROM afterwords ORDER BY id DESC")[0], { model: "other/vendor/writer", thinking_level: "high" });
+
+		ctx.sessionManager = session;
+		append("changed chat");
+		assert.match(await edit(), /Current \(test\/plain\)[\s\S]*Current \(off\)/);
+		await quit();
+		assert.deepEqual(writers.at(-1), [plain, undefined], "Current follows the next session without reconfiguration");
+		assert.partialDeepStrictEqual(logs.at(-1), { writer: "test/plain", thinkingLevel: "off" });
+		ctx.model = undefined;
+		append("missing chat");
+		const count = writers.length;
+		await quit();
+		assert.equal(writers.length, count, "Current never falls back to Sol when there is no chat model");
+		await edit(enter, ..."writer", enter, down, enter, esc);
+		assert.match(screens.at(-2)!, /Lesson thinking/, "Choosing a fixed model re-enables thinking selection");
+		await edit(down, down, enter);
+		assert.match(await edit(), /Model\s+openai-codex\/gpt-6.2-sol[\s\S]*Thinking\s+medium/);
+		ctx.sessionManager = second;
+
+		// A second menu changes provider while the first still shows Sol Medium.
+		const warnings: string[] = [];
+		const staleUI = {
+			notify: (message: string) => warnings.push(message),
+			custom: async (factory: Function) => {
+				const menu = factory({ requestRender() {} }, themeModule.theme, getKeybindings(), () => {});
+				menu.handleInput(down);
+				menu.handleInput(enter);
+				await edit(enter, ..."plain", enter);
+				menu.handleInput(down);
+				menu.handleInput(enter);
+				const refreshed = menu.render(100).map(stripVTControlCharacters).join("\n");
+				assert.match(refreshed, /Model\s+test\/plain/);
+				assert.match(refreshed, /Thinking\s+off/);
+				menu.handleInput(esc);
+			},
+		};
+		await command.handler("settings", { ...ctx, ui: staleUI });
+		assert.match(warnings.join(" "), /changed in another session/);
+		assert.match(await edit(), /Model\s+test\/plain/, "A stale edit must not restore the previous provider");
+
+		const previousCalls = writers.length;
+		second.appendMessage({ role: "user", content: "Router check", timestamp: Date.now() });
+		for (const gateway of gateways) {
+			const stored = db();
+			const key = `openrouter/${gateway.id}`;
+			try { stored.prepare("UPDATE settings SET value = ? WHERE key = 'lesson_model'").run(key); }
+			finally { stored.close(); }
+			await quit();
+			assert.equal(writers.length, previousCalls, "A previously stored router is not used");
+			assert.partialDeepStrictEqual(logs.at(-1), { writer: key, failure: "lesson model or thinking unavailable", attempts: [] });
+		}
 	} finally {
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previous;
