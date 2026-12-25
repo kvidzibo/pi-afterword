@@ -9,8 +9,9 @@ automatically injected into future conversations.
 
 ## Install
 
-Requires **Pi 1.5.0+** and **Node 22.19+**. Pinote is optional; its Done trigger
-requires pi-note 0.35.0+.
+Use **Pi 1.6.0+** for built-in Sol support and **Node 22.19+**. Pi 1.5.0 can
+still browse saved notes. Pinote is optional; its Done trigger requires pi-note
+0.35.0+.
 
 **Generation requires GPT-6.2 Sol through OpenAI Codex.** Eligible sessions send
 their full context to OpenAI Codex, even when the chat uses another provider.

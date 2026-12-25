@@ -714,6 +714,64 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 	}
 });
 
+test("Codex payloads start at medium even after a Sol High chat", async (t) => {
+	const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-codex-responses");
+	const temp = mkdtempSync("/tmp/pi-afterword-effort-");
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = temp;
+	t.after(() => {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		rmSync(temp, { recursive: true, force: true });
+	});
+	const session = SessionManager.inMemory(temp);
+	const model = { ...sol, input: ["text"], baseUrl: "https://example.invalid", compat: { supportsMidConvoEffort: true } };
+	const reply = (text: string, effort: string) => ({
+		role: "assistant", model: sol.id, provider: sol.provider, api: sol.api, providerThinkingLevel: effort,
+		content: [{ type: "text", text }], stopReason: "stop", timestamp: Date.now(), usage: { totalTokens: 30 },
+	});
+	for (let i = 0; i < 10; i++) {
+		session.appendMessage({ role: "user", content: `Step ${i}`, timestamp: Date.now() });
+		session.appendMessage(reply("Checked", "high"));
+	}
+	const before = structuredClone(session.buildSessionProjection().messages);
+	const handlers = new Map<string, Function>();
+	afterword({
+		registerCommand: () => {},
+		on: (event: string, handler: Function) => handlers.set(event, handler),
+		getSettings: () => ({}), getThinkingLevel: () => "high", appendEntry: () => {},
+	});
+	// Exercise Pi's real Codex serializer but stop before any network request.
+	const apiKey = `test.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test" } }))}.test`;
+	const payloads: any[] = [];
+	const efforts: string[] = [];
+	const ctx = {
+		mode: "tui", model, cwd: temp, sessionManager: session, isIdle: () => true, ui: { notify() {} },
+		modelRegistry: {
+			find: () => model, hasConfiguredAuth: () => true,
+			streamSimple: (writer: any, context: any, options: any) => ({
+				result: async () => {
+					for (const message of context.messages) if (message.providerThinkingLevel) efforts.push(message.providerThinkingLevel);
+					await streamSimple(writer, context, { ...options, apiKey, onPayload(body: any) {
+						payloads.push(body);
+						throw new Error("offline payload check");
+					} }).result();
+					return reply(payloads.length === 1 ? "long ".repeat(31) : "Shortened lesson.", "medium");
+				},
+			}),
+		},
+	};
+	await handlers.get("session_shutdown")!({ reason: "new" }, ctx);
+	assert.equal(payloads.length, 2, "Initial request and shortening");
+	for (const body of payloads) {
+		assert.equal(body.model, sol.id);
+		assert.equal(body.reasoning.effort, "medium");
+		assert.ok(!body.input.some((item: any) => item.type === "configuration_update" && item.reasoning?.effort !== "medium"));
+	}
+	assert.ok(!efforts.includes("high"), "Do not replay historical Sol High metadata");
+	assert.deepEqual(session.buildSessionProjection().messages, before, "Preserve the original Sol High session");
+});
+
 test("settings show fixed Sol Medium; legacy routing is ignored and unavailable Sol never falls back", async (t) => {
 	const temp = mkdtempSync("/tmp/pi-afterword-settings-test-");
 	const previous = process.env.PI_CODING_AGENT_DIR;

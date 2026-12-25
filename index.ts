@@ -148,7 +148,10 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	if (!writer) throw new Failure("Sol medium unavailable");
 	// The request never enters the session. Continuation state and Codex's per-session WebSocket
 	// (SSE still sends the session's cache key) stay with the real conversation.
-	let messages: Message[] = [...history, { role: "user", content: INSTRUCTION, timestamp: Date.now() }];
+	// Codex can use the first historical Sol effort as the request baseline, overriding reasoning.
+	const messagesForLesson = history.map((message) => message.role === "assistant" && message.providerThinkingLevel !== undefined
+		? { ...message, providerThinkingLevel: undefined } : message);
+	let messages: Message[] = [...messagesForLesson, { role: "user", content: INSTRUCTION, timestamp: Date.now() }];
 	const options: SimpleStreamOptions = { reasoning: THINKING, sessionId, disableContinuation: true, transport: "sse" };
 	let result, author, note: string;
 	while (true) {
