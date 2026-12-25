@@ -12,6 +12,10 @@ automatically injected into future conversations.
 Requires **Pi 1.5.0+** and **Node 22.19+**. Pinote is optional; its Done trigger
 requires pi-note 0.35.0+.
 
+**Generation requires GPT-6.2 Sol through OpenAI Codex.** Eligible sessions send
+their full context to OpenAI Codex, even when the chat uses another provider.
+Browsing saved lessons does not require credentials.
+
 Before the first npm release, install from GitHub after the package PR is merged:
 
 ```sh
@@ -34,25 +38,23 @@ At interactive startup, `Afterwords: N` shows the saved-note count without addin
 model context. `/pi-afterword` opens the list, newest first; notes themselves are never edited. Arrows select,
 Page Up/Down scroll, Enter shows details, and Escape returns or closes. Browsing
 makes no model requests and does not inject notes into the conversation. Each note's
-header shows its generating model (with `fallback for <session model>` when a
-[fallback model](#fallback-model) wrote it), the session's thinking level and Pi's cost
-estimate for all requests behind the note. Older notes without a saved thinking
-level or cost show `unknown`; notes from before 0.11.0 show the level of their
-separate generation request.
+header shows the generating model, requested thinking level and Pi's cost
+estimate for all requests behind the note. Older notes retain any fallback
+labels and show `unknown` for missing thinking levels or costs.
 
 Generation requires **10 assistant turns on the active branch**, including
 tool-call responses and compacted turns. Eligible interactive quit (including
-handled SIGTERM/SIGHUP), `/new` (outgoing session), and successful Pinote Done ask
-the session's own model what it learned: Pi's next request for the session (same
-system prompt, tools, history, session ID and thinking level) plus one question.
-Providers can therefore reuse the session's prompt cache. The question and answer
+handled SIGTERM/SIGHUP), `/new` (outgoing session), and successful Pinote Done
+ask **GPT-6.2 Sol with medium thinking** for a lesson. The request uses the
+session's system prompt, tools, history and session ID plus one question.
+The question and answer
 are never added to the session. The lesson aims for 25 words, never more than 30. It
 prefers verified causes/fixes, surprising constraints or failed approaches;
 otherwise it records an important decision and its rationale. Done during a running
 agent turn is skipped (`agent busy`), and a turn that starts during generation
 interrupts it: a request with the session's ID could disturb that turn.
 
-When a request starts, Pi shows `Generating afterword…`. The terminal tab shows
+When a request starts, Pi shows `Generating afterword with openai-codex/gpt-6.2-sol (medium)…`. The terminal tab shows
 progress during generation in Kitty or when Pi's `terminal.showTerminalProgress`
 is enabled. Set it to `false` to disable tab progress even in Kitty.
 After SQLite commits a new note, Pi prints `Afterword saved (cost $…):` followed
@@ -81,26 +83,17 @@ terminal failure may prevent saving. Provider and database failures are not
 retried; synchronous filesystem calls cannot be preempted by JavaScript timers.
 Requests may incur provider charges outside Pi's main-turn usage totals.
 
-### Fallback model
+### Lesson settings
 
-One session model can be excluded from writing afterwords. Press `s` in the list,
-or run `/pi-afterword settings`, and pick an **Excluded model** and a **Fallback
-model** from the models Pi has credentials for; `none` clears either. A virtual,
-routed model can be excluded but cannot be the fallback. Both are
-stored in the database's `settings` table and apply to all sessions.
+Press `s` in the list or run `/pi-afterword settings` to check the fixed model
+(`openai-codex/gpt-6.2-sol`), thinking level (`medium`) and configuration status.
+These apply to every generation and shortening request. They do not change the
+chat model or its thinking level.
 
-When the session's model is the excluded one (exact `provider/id`), the fallback
-model answers the same request instead. Pi shows `Generating afterword with
-fallback model …`, and the saved note, its list entry and the session-file
-diagnostics name the fallback. If no fallback is set, or it has no credentials or
-fails, no note is saved (`fallback model unavailable` or `model error`): the
-excluded model is never used.
-
-The fallback receives the **whole session context** at its own provider. It cannot
-reuse the excluded model's prompt cache, so expect to pay for the full input unless
-the fallback has cached the same session itself. The session's thinking level
-is requested; Pi maps it onto the levels the fallback supports, which can be higher
-or lower.
+If Sol, medium thinking or Codex credentials are unavailable, Afterword skips
+the lesson rather than switching models. Previous excluded and fallback model
+settings are ignored. A different chat model's prompt cache cannot be reused;
+expect the full input cost unless Sol has cached the same context.
 
 ### Reviewed marker
 
@@ -124,7 +117,7 @@ Databases from before 0.13.0 gain the table on the next save or `/pi-afterword`.
 
 A failed save names its category, such as `note too long`, `timed out`,
 `model error` or `database error`. Each generation also appends a `pi-afterword`
-custom entry to the session file: outcome, trigger, task ID, session model, fallback model if used, total duration,
+custom entry to the session file: outcome, trigger, task ID, session model, requested writer and thinking level, total duration,
 per-request duration, stop reason, word count and token usage with Pi's cost
 estimate (including cache reads and writes), plus the failure category and up
 to 200 characters of the database error or of a provider error on the first
@@ -143,11 +136,11 @@ service or runtime dependency is required. The directory and database use
 owner-only permissions. Stop Pi sessions before backing up or moving the database.
 
 The database is **local and unencrypted**. Notes and metadata (session ID,
-conversation hash, project directory, model, excluded session model, thinking level, cost estimate, timestamp, trigger
+conversation hash, project directory, model, thinking level, cost estimate, timestamp, trigger
 and optional task ID) can contain sensitive project information despite the no-secrets instruction.
 Session-file diagnostics can contain provider or database error text.
-Generation sends the session's full context to its model provider again, as a
-normal turn would; with a fallback model, to that model's provider instead.
+Generation sends the session's full context to OpenAI Codex regardless of the
+chat provider.
 
 ## Development
 

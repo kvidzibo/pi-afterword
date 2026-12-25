@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.16.0
+
+- Always generate and shorten lessons with GPT-6.2 Sol at medium thinking. This sends full session context to OpenAI Codex even for chats on other providers. Without a usable Sol configuration, no lesson is saved.
+- Replace the excluded and fallback model pickers with a read-only settings view. Existing notes keep their original model and thinking metadata.
+
 ## 0.15.0
 
 - Show terminal tab progress while generating an afterword in Kitty or when Pi's terminal progress setting is enabled.
