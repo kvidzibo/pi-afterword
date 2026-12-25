@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { chmodSync, closeSync, mkdirSync, openSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { getCurrentSystemMessage, getSupportedThinkingLevels, type Message, type SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { convertToLlm, DynamicBorder, ExtensionSelectorComponent, getAgentDir, keyHint, rawKeyHint, serializeConversation, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Container, ScrollView, Spacer, Text } from "@earendil-works/pi-tui";
+import { convertToLlm, DynamicBorder, ExtensionSelectorComponent, getAgentDir, getSelectListTheme, getSettingsListTheme, keyHint, rawKeyHint, serializeConversation, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Container, fuzzyFilter, Input, ScrollView, SelectList, SettingsList, Spacer, Text, type Component } from "@earendil-works/pi-tui";
 
 const MIN_AGENT_TURNS = 10;
 const DEADLINE_MS = 20_000;
@@ -44,16 +44,22 @@ class Failure extends Error {
 const detail = (error: unknown) => String(error instanceof Error ? error.message : error).slice(0, 200);
 
 const modelKey = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
-const WRITER = { provider: "openai-codex", id: "gpt-6.2-sol" };
-const THINKING = "medium";
+const DEFAULTS = { model: "openai-codex/gpt-6.2-sol", thinking: "medium" };
+type LessonSettings = typeof DEFAULTS;
+type Generation = { settings?: LessonSettings; attempts: Attempt[] };
 
-function lessonModel(ctx: ExtensionContext) {
-	const model = ctx.modelRegistry.find(WRITER.provider, WRITER.id);
-	if (model?.api !== "openai-codex-responses" || !ctx.modelRegistry.hasConfiguredAuth(model)) return;
-	// Don't let Pi clamp or remap the fixed effort to another level.
-	if (!getSupportedThinkingLevels(model).includes(THINKING)) return;
-	const effort = model.thinkingLevelMap?.[THINKING];
-	if (effort === undefined || effort === THINKING) return model;
+function levels(model: NonNullable<ExtensionContext["model"]>) {
+	if (model.api === "pi-virtual") return []; // A router could silently switch writers.
+	// Codex maps some levels to a different effort (e.g. Sol minimal → low).
+	return getSupportedThinkingLevels(model).filter((level) => model.api !== "openai-codex-responses" ||
+		level === "off" || (model.thinkingLevelMap?.[level] ?? level) === level);
+}
+
+function lessonModel(ctx: ExtensionContext, key: string) {
+	const slash = key.indexOf("/"); // Model IDs themselves can contain slashes.
+	if (slash <= 0) return;
+	const model = ctx.modelRegistry.find(key.slice(0, slash), key.slice(slash + 1));
+	if (model && ctx.modelRegistry.hasConfiguredAuth(model)) return { writer: model, levels: levels(model) };
 }
 
 type Completion = { taskId: number; signal: AbortSignal; waitUntil: (work: Promise<unknown>) => void };
@@ -83,13 +89,23 @@ async function database() {
 				note TEXT NOT NULL,
 				UNIQUE (session_id, context_hash)
 			);
-			CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value INTEGER NOT NULL)`);
+			CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+			CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
 		const columns = new Set(db.prepare("PRAGMA table_info(afterwords)").all().map((column) => column.name));
 		for (const [name, type] of [["thinking_level", "TEXT"], ["cost", "REAL"], ["fallback_for", "TEXT"]]) {
 			if (!columns.has(name)) db.exec(`ALTER TABLE afterwords ADD COLUMN ${name} ${type}`);
 		}
 		return db;
 	} catch (error) { db.close(); throw error; }
+}
+
+type Database = Awaited<ReturnType<typeof database>>;
+
+function readSettings(db: Database): LessonSettings {
+	const rows = db.prepare("SELECT key, value FROM settings WHERE key IN ('lesson_model', 'lesson_thinking')").all();
+	if (!rows.length) return DEFAULTS;
+	const values = new Map(rows.map((row) => [row.key, row.value]));
+	return { model: String(values.get("lesson_model") ?? ""), thinking: String(values.get("lesson_thinking") ?? "") };
 }
 
 /** Pi's own request conversion when images are blocked: each run of images becomes one placeholder. */
@@ -127,7 +143,7 @@ function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, forcedPrompt: string 
 	};
 }
 
-async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeof snapshot>>, reason: Reason, taskId: number | undefined, signal: AbortSignal, deadline: number, attempts: Attempt[], onGenerating: () => void): Promise<string | undefined> {
+async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeof snapshot>>, reason: Reason, taskId: number | undefined, signal: AbortSignal, deadline: number, generation: Generation, onGenerating: (settings: LessonSettings) => void): Promise<string | undefined> {
 	const check = () => {
 		signal.throwIfAborted();
 		if (performance.now() >= deadline) throw new Failure("timed out");
@@ -138,28 +154,32 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	};
 	check();
 	const { history, hash, sessionId, cwd, busy } = state;
-	const duplicate = await storage(async () => {
+	const { attempts } = generation;
+	const settings = await storage(async () => {
 		const db = await database();
-		try { return db.prepare("SELECT id FROM afterwords WHERE session_id = ? AND context_hash = ?").get(sessionId, hash); }
+		try { return db.prepare("SELECT id FROM afterwords WHERE session_id = ? AND context_hash = ?").get(sessionId, hash) ? undefined : readSettings(db); }
 		finally { db.close(); }
 	});
-	if (duplicate) return;
-	const writer = lessonModel(ctx);
-	if (!writer) throw new Failure("Sol medium unavailable");
+	if (!settings) return;
+	generation.settings = settings;
+	const selected = lessonModel(ctx, settings.model);
+	const thinking = selected?.levels.find((level) => level === settings.thinking);
+	if (!selected || !thinking) throw new Failure("lesson model or thinking unavailable");
+	const { writer } = selected;
 	// The request never enters the session. Continuation state and Codex's per-session WebSocket
 	// (SSE still sends the session's cache key) stay with the real conversation.
-	// Codex can use the first historical Sol effort as the request baseline, overriding reasoning.
+	// Codex can use the first historical effort as the request baseline, overriding reasoning.
 	const messagesForLesson = history.map((message) => message.role === "assistant" && message.providerThinkingLevel !== undefined
 		? { ...message, providerThinkingLevel: undefined } : message);
 	let messages: Message[] = [...messagesForLesson, { role: "user", content: INSTRUCTION, timestamp: Date.now() }];
-	const options: SimpleStreamOptions = { reasoning: THINKING, sessionId, disableContinuation: true, transport: "sse" };
+	const options: SimpleStreamOptions = { reasoning: thinking === "off" ? undefined : thinking, sessionId, disableContinuation: true, transport: "sse" };
 	let result, author, note: string;
 	while (true) {
 		check(); // Never start a request whose result could not be saved.
 		// A running turn takes precedence over the lesson request.
 		// Checked before each request: nothing awaits between this and sending it.
 		if (busy || !ctx.isIdle()) throw new Failure("agent busy");
-		if (!attempts.length) onGenerating();
+		if (!attempts.length) onGenerating(settings);
 		const attempt: Attempt = { started: performance.now() };
 		attempts.push(attempt);
 		// A shortening request carries the note, which a provider error may echo: keep its detail out of the log.
@@ -191,7 +211,7 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 			db.exec("BEGIN IMMEDIATE"); // Never wait for locks during shutdown.
 			check();
 			const inserted = db.prepare("INSERT OR IGNORE INTO afterwords (session_id, context_hash, task_id, reason, cwd, model, thinking_level, cost, created_at, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-				.run(sessionId, hash, taskId ?? null, reason, cwd, `${author.provider ?? writer.provider}/${author.responseModel ?? author.model ?? writer.id}`, THINKING, totalCost(attempts), new Date().toISOString(), note);
+				.run(sessionId, hash, taskId ?? null, reason, cwd, `${author.provider ?? writer.provider}/${author.responseModel ?? author.model ?? writer.id}`, thinking, totalCost(attempts), new Date().toISOString(), note);
 			check();
 			db.exec("COMMIT");
 			return inserted.changes ? note : undefined;
@@ -202,17 +222,131 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	});
 }
 
+/** Pi's settings submenu: a titled, type-to-filter select list. */
+function settingPicker(theme: Theme, keybindings: Keybindings, title: string, description: string, options: string[], current: string, onSelect: (value: string) => void, onCancel: () => void): Component {
+	const search = new Input();
+	let list: SelectList;
+	const filter = (preselect?: string) => {
+		const values = search.getValue() ? fuzzyFilter(options, search.getValue(), (option) => option) : options;
+		list = new SelectList(values.map((value) => ({ value, label: value })), Math.min(values.length, 10), getSelectListTheme());
+		if (preselect !== undefined && values.includes(preselect)) list.setSelectedIndex(values.indexOf(preselect));
+		list.onSelect = (item) => onSelect(item.value);
+		list.onCancel = onCancel;
+	};
+	filter(current);
+	search.onSubmit = () => list.handleInput("\r");
+	const container = new Container();
+	container.addChild(new Text(theme.bold(theme.fg("accent", title)), 0, 0));
+	container.addChild(new Spacer(1));
+	container.addChild(new Text(theme.fg("muted", description), 0, 0));
+	container.addChild(new Spacer(1));
+	container.addChild(search);
+	container.addChild(new Spacer(1));
+	container.addChild({ render: (width: number) => list.render(width), invalidate: () => list.invalidate(), handleMouse: (event) => list.handleMouse?.(event) } as Component);
+	container.addChild(new Spacer(1));
+	container.addChild(new Text(theme.fg("dim", "  Type to filter · Enter to select · Esc to go back"), 0, 0));
+	// The container itself, so Pi's mouse routing reaches the list.
+	return Object.assign(container, {
+		handleInput(data: string) {
+			if (["up", "down", "pageUp", "pageDown", "confirm", "cancel"].some((name) => keybindings.matches(data, `tui.select.${name}` as Parameters<Keybindings["matches"]>[1]))) list.handleInput(data);
+			else {
+				search.handleInput(data);
+				filter();
+			}
+		},
+	});
+}
+type Custom = Parameters<Parameters<ExtensionContext["ui"]["custom"]>[0]>;
+type Theme = Custom[1];
+type Keybindings = Custom[2];
+
 async function showSettings(ctx: ExtensionContext): Promise<void> {
-	const status = lessonModel(ctx) ? "Configured" : "Unavailable — lessons will be skipped";
-	const description = `Model: ${modelKey(WRITER)}\nThinking: ${THINKING}\nStatus: ${status}\n\nAll sessions use these fixed settings. The full context goes to OpenAI Codex. No fallback.`;
-	await ctx.ui.custom<void>((_tui, _theme, _keybindings, done) =>
-		new ExtensionSelectorComponent("Afterword settings", ["Back"], () => done(), () => done(), { description }));
+	let db: Database | undefined;
+	try {
+		db = await database();
+		let settings = readSettings(db);
+		const save = db.prepare(`INSERT INTO settings (key, value) VALUES ('lesson_model', ?), ('lesson_thinking', ?)
+			ON CONFLICT (key) DO UPDATE SET value = excluded.value`);
+		const models = ctx.modelRegistry.getAvailable().filter((model) => levels(model).length).map(modelKey).sort();
+		const choices = (key: string) => lessonModel(ctx, key)?.levels ?? [];
+		await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
+			const header = new Text("", 1, 0);
+			const list = new SettingsList([
+				{
+					id: "model", label: "Model", currentValue: settings.model,
+					description: "All sessions send their full context to this model's provider. No fallback.",
+					submenu: (current, close) => settingPicker(theme, keybindings, "Lesson model",
+						"Choose a model with credentials. Its provider receives the full session context.", models, current, close, () => close()),
+				},
+				{
+					id: "thinking", label: "Thinking", currentValue: settings.thinking,
+					description: "Applies to lessons and shortening retries, independently of chat settings.",
+					submenu: (current, close) => {
+						const supported = choices(settings.model);
+						return settingPicker(theme, keybindings, "Lesson thinking", supported.length ? settings.model : "Choose an available model first.",
+							supported, current, close, () => close());
+					},
+				},
+				{
+					id: "reset", label: "Reset to defaults", currentValue: "", values: [""],
+					description: `Restore ${DEFAULTS.model} with ${DEFAULTS.thinking} thinking.`,
+				},
+			], 3, getSettingsListTheme(), (id, value) => {
+				let next: LessonSettings;
+				if (id === "model") {
+					const supported = choices(value);
+					const thinking = supported.find((level) => level === settings.thinking) ??
+						supported.find((level) => level === DEFAULTS.thinking) ?? supported[0];
+					if (!thinking) {
+						update();
+						ctx.ui.notify("Lesson model unavailable.", "error");
+						return;
+					}
+					next = { model: value, thinking };
+				} else if (id === "thinking") next = { ...settings, thinking: value };
+				else next = DEFAULTS;
+				try {
+					// Save both values in one statement before the next keypress or shutdown.
+					save.run(next.model, next.thinking);
+					settings = next;
+				} catch {
+					ctx.ui.notify("Afterword settings could not be saved.", "error");
+				}
+				update();
+			}, () => done());
+			const update = () => {
+				const available = choices(settings.model).some((level) => level === settings.thinking);
+				const status = available ? theme.fg("muted", " · Changes save immediately") : theme.fg("warning", " · Unavailable — lessons will be skipped");
+				header.setText(theme.bold(theme.fg("accent", "Afterword settings")) + status);
+				list.updateValue("model", settings.model);
+				list.updateValue("thinking", settings.thinking);
+				tui.requestRender();
+			};
+			const container = new Container();
+			container.addChild(new DynamicBorder());
+			container.addChild(new Spacer(1));
+			container.addChild(header);
+			container.addChild(new Spacer(1));
+			container.addChild(list);
+			container.addChild(new DynamicBorder());
+			update();
+			return Object.assign(container, {
+				capturesViewportInput: list.capturesViewportInput,
+				handleInput(data: string) {
+					list.handleInput(data);
+					tui.requestRender();
+				},
+			});
+		});
+	} catch {
+		ctx.ui.notify("Afterword settings could not be opened.", "error");
+	} finally { db?.close(); }
 }
 
 export default function (pi: ExtensionAPI): void {
 	if (process.env.PI_DELEGATE_CHILD === "1" || process.env.PI_REVIEW_WRAPPER_ACTIVE === "1") return;
 	pi.registerCommand("pi-afterword", {
-		description: "Browse saved afterwords; `settings` shows the lesson model and thinking level",
+		description: "Browse saved afterwords; `settings` sets the lesson model and thinking level",
 		handler: async (args, ctx) => {
 			if (ctx.mode !== "tui") {
 				ctx.ui.notify("/pi-afterword requires interactive mode.", "error");
@@ -436,7 +570,8 @@ export default function (pi: ExtensionAPI): void {
 			if (quitting() && !process.stdin.isRaw) console.log(message);
 			else ctx.ui.notify(message, "info");
 		};
-		const attempts: Attempt[] = [];
+		const generation: Generation = { attempts: [] };
+		const { attempts } = generation;
 		// Session-file diagnostics only: custom entries never reach the model or the conversation hash.
 		let logged = false;
 		const log = (outcome: string, failure?: Failure) => {
@@ -444,21 +579,21 @@ export default function (pi: ExtensionAPI): void {
 			logged = true;
 			try {
 				pi.appendEntry("pi-afterword", {
-					outcome, trigger: reason, taskId, model: state.model && modelKey(state.model), writer: modelKey(WRITER), thinkingLevel: THINKING,
+					outcome, trigger: reason, taskId, model: state.model && modelKey(state.model), writer: generation.settings?.model, thinkingLevel: generation.settings?.thinking,
 					ms: Math.round(performance.now() - deadline + DEADLINE_MS), failure: failure?.category, detail: failure?.detail,
 					// An interrupted request is still pending: report its elapsed time so far.
 					attempts: attempts.map(({ started, ms, ...rest }) => ({ ms: ms ?? Math.round(performance.now() - started), ...rest })),
 				});
 			} catch { /* The session may already be closed or replaced. */ }
 		};
-		const work = Promise.race([record(ctx, state, reason, taskId, signal, deadline, attempts, () => {
+		const work = Promise.race([record(ctx, state, reason, taskId, signal, deadline, generation, (settings) => {
 			if (state.showProgress && process.stdout.isTTY && (!progress || progress === "agent")) {
 				const busy = () => process.stdout.write("\x1b]9;4;3\x1b\\");
 				busy();
 				progress = setInterval(busy, process.env.KITTY_WINDOW_ID ? 125 : 1000);
 				progress.unref();
 			}
-			notify(`Generating afterword with ${modelKey(WRITER)} (${THINKING})…`);
+			notify(`Generating afterword with ${settings.model} (${settings.thinking})…`);
 		}), interrupted])
 			.then((note) => {
 				if (attempts.length) log(note ? "saved" : "duplicate");

@@ -2,8 +2,8 @@
 
 ## 0.16.0
 
-- Always generate and shorten lessons with GPT-6.2 Sol at medium thinking. This sends full session context to OpenAI Codex even for chats on other providers. Without a usable Sol configuration, no lesson is saved.
-- Replace the excluded and fallback model pickers with a read-only settings view. Existing notes keep their original model and thinking metadata.
+- Generate and shorten lessons with a dedicated model and thinking level, defaulting to GPT-6.2 Sol Medium. Full session context goes to the selected provider (OpenAI Codex by default), even for chats on other providers.
+- Choose a model and supported thinking level or reset both defaults in `/pi-afterword settings`. Settings apply across sessions. Unavailable selections skip generation without falling back. Existing notes keep their original metadata.
 
 ## 0.15.0
 

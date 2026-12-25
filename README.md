@@ -9,12 +9,11 @@ automatically injected into future conversations.
 
 ## Install
 
-Use **Pi 1.6.0+** for built-in Sol support and **Node 22.19+**. Pi 1.5.0 can
-still browse saved notes. Pinote is optional; its Done trigger requires pi-note
-0.35.0+.
+Requires **Pi 1.5.0+** and **Node 22.19+**. Use Pi 1.6.0+ for built-in GPT-6.2
+Sol support. Pinote is optional; its Done trigger requires pi-note 0.35.0+.
 
-**Generation requires GPT-6.2 Sol through OpenAI Codex.** Eligible sessions send
-their full context to OpenAI Codex, even when the chat uses another provider.
+**Eligible sessions send their full context to the lesson model's provider**,
+even if the chat uses a different provider. The default is OpenAI Codex.
 Browsing saved lessons does not require credentials.
 
 Before the first npm release, install from GitHub after the package PR is merged:
@@ -46,7 +45,7 @@ labels and show `unknown` for missing thinking levels or costs.
 Generation requires **10 assistant turns on the active branch**, including
 tool-call responses and compacted turns. Eligible interactive quit (including
 handled SIGTERM/SIGHUP), `/new` (outgoing session), and successful Pinote Done
-ask **GPT-6.2 Sol with medium thinking** for a lesson. The request uses the
+ask the configured model (default: **GPT-6.2 Sol with medium thinking**) for a lesson. The request uses the
 session's system prompt, tools, history and session ID plus one question.
 The question and answer
 are never added to the session. The lesson aims for 25 words, never more than 30. It
@@ -55,7 +54,7 @@ otherwise it records an important decision and its rationale. Done during a runn
 agent turn is skipped (`agent busy`), and a turn that starts during generation
 interrupts it: a request with the session's ID could disturb that turn.
 
-When a request starts, Pi shows `Generating afterword with openai-codex/gpt-6.2-sol (medium)…`. The terminal tab shows
+When a request starts, Pi shows the lesson model and thinking level. The terminal tab shows
 progress during generation in Kitty or when Pi's `terminal.showTerminalProgress`
 is enabled. Set it to `false` to disable tab progress even in Kitty.
 After SQLite commits a new note, Pi prints `Afterword saved (cost $…):` followed
@@ -86,15 +85,22 @@ Requests may incur provider charges outside Pi's main-turn usage totals.
 
 ### Lesson settings
 
-Press `s` in the list or run `/pi-afterword settings` to check the fixed model
-(`openai-codex/gpt-6.2-sol`), thinking level (`medium`) and configuration status.
-These apply to every generation and shortening request. They do not change the
-chat model or its thinking level.
+Press `s` in the list or run `/pi-afterword settings`. Changes save immediately
+for all projects and sessions in this Pi agent directory. They never change
+your chat model or thinking level.
 
-If Sol, medium thinking or Codex credentials are unavailable, Afterword skips
-the lesson rather than switching models. Previous excluded and fallback model
-settings are ignored. A different chat model's prompt cache cannot be reused;
-expect the full input cost unless Sol has cached the same context.
+- **Model:** Type to filter models with configured credentials. Virtual routers
+  are excluded. Changing models keeps the current thinking level if supported,
+  otherwise selects medium or the first supported level.
+- **Thinking:** Choose a level supported by that model. Non-reasoning models
+  use `off`.
+- **Reset to defaults:** Restore `openai-codex/gpt-6.2-sol` and `medium`.
+
+Generation and shortening use the same selection. If the saved model, credentials
+or level are unavailable, Afterword skips the lesson rather than switching models.
+Old excluded and fallback model settings are ignored. A different chat model's
+prompt cache cannot be reused; expect the full input cost unless the lesson model
+has cached the same context.
 
 ### Reviewed marker
 
@@ -140,8 +146,8 @@ The database is **local and unencrypted**. Notes and metadata (session ID,
 conversation hash, project directory, model, thinking level, cost estimate, timestamp, trigger
 and optional task ID) can contain sensitive project information despite the no-secrets instruction.
 Session-file diagnostics can contain provider or database error text.
-Generation sends the session's full context to OpenAI Codex regardless of the
-chat provider.
+Generation sends the full context to the selected lesson provider, even when
+the chat runs locally or uses a different provider.
 
 ## Development
 

@@ -772,7 +772,7 @@ test("Codex payloads start at medium even after a Sol High chat", async (t) => {
 	assert.deepEqual(session.buildSessionProjection().messages, before, "Preserve the original Sol High session");
 });
 
-test("settings show fixed Sol Medium; legacy routing is ignored and unavailable Sol never falls back", async (t) => {
+test("global model and thinking settings default to Sol Medium, ignore legacy routing and never fall back", async (t) => {
 	const temp = mkdtempSync("/tmp/pi-afterword-settings-test-");
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = temp;
@@ -798,20 +798,29 @@ test("settings show fixed Sol Medium; legacy routing is ignored and unavailable 
 	};
 	for (let i = 0; i < 10; i++) append(`step ${i}`);
 	let available: (typeof sol & { thinkingLevelMap?: { medium: string } }) | undefined = sol;
+	const other = { provider: "other", id: "vendor/writer", api: "openai-responses", reasoning: true,
+		thinkingLevelMap: { off: null, minimal: null, medium: null } };
+	const plain = { provider: "test", id: "plain", api: "openai-completions", reasoning: false };
+	const router = { provider: "auto", id: "router", api: "pi-virtual", reasoning: true };
 	let authenticated = true;
+	let otherEnabled = true;
+	let shorten = false;
 	const writers: unknown[] = [];
 	const screens: string[] = [];
 	let keys: string[] = [];
 	const ctx: any = {
 		mode: "tui", hasUI: true, cwd: temp, sessionManager: session, isIdle: () => true, model: { provider: "test", id: "chat" },
 		modelRegistry: {
+			getAvailable: () => [sol, other, plain, router],
 			find(provider: string, id: string) {
-				return provider === "openai-codex" && id === "gpt-6.2-sol" ? available : undefined;
+				return [available, other, plain, router].find((model) => model?.provider === provider && model.id === id);
 			},
-			hasConfiguredAuth: (model: unknown) => model === available && authenticated,
+			hasConfiguredAuth: (model: unknown) => model === other ? otherEnabled : authenticated,
 			streamSimple(model: unknown, _context: unknown, options: any) {
 				writers.push([model, options.reasoning]);
-				return { result: async () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Keep lessons independent of chat settings." }], usage: { cost: { total: 0.01 } } }) };
+				const text = shorten ? "long ".repeat(31) : "Keep lessons independent of chat settings.";
+				shorten = false;
+				return { result: async () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }], usage: { cost: { total: 0.01 } } }) };
 			},
 		},
 		ui: {
@@ -838,17 +847,15 @@ test("settings show fixed Sol Medium; legacy routing is ignored and unavailable 
 	try {
 		keys = ["\x1b"];
 		await command.handler(" settings ", ctx);
-		assert.match(screens[0], /Model: openai-codex\/gpt-6.2-sol/);
-		assert.match(screens[0], /Thinking: medium/);
-		assert.match(screens[0], /Status: Configured/);
+		assert.match(screens[0], /Model\s+openai-codex\/gpt-6.2-sol/);
+		assert.match(screens[0], /Thinking\s+medium/);
+		assert.match(screens[0], /Reset to defaults/);
 		assert.doesNotMatch(screens[0], /Excluded model|Fallback model/);
-		assert.equal(existsSync(join(temp, "afterword")), false, "Viewing settings does not create storage");
+		assert.deepEqual(query("SELECT * FROM settings"), [], "Opening settings does not persist defaults");
 
-		mkdirSync(join(temp, "afterword"));
 		const handle = db();
 		try {
-			handle.exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-				INSERT INTO settings VALUES ('excluded_model', 'test/chat'), ('fallback_model', 'test/old');`);
+			handle.exec("INSERT INTO settings VALUES ('excluded_model', 'test/chat'), ('fallback_model', 'test/old')");
 		} finally { handle.close(); }
 		await quit();
 		assert.deepEqual(writers, [[sol, "medium"]]);
@@ -860,10 +867,10 @@ test("settings show fixed Sol Medium; legacy routing is ignored and unavailable 
 		try { legacy.exec("UPDATE afterwords SET model = 'test/old', fallback_for = 'test/chat'"); }
 		finally { legacy.close(); }
 		authenticated = false;
-		keys = ["s", "\r", "\r", "\x1b", "\x1b"];
+		keys = ["s", "\x1b", "\r", "\x1b", "\x1b"];
 		await command.handler("", ctx);
 		assert.match(screens[1], /s settings/);
-		assert.match(screens[2], /Status: Unavailable/);
+		assert.match(screens[2], /Unavailable/);
 		assert.match(screens[3], /test\/old \(fallback for test\/chat\)/);
 		assert.match(screens[4], /Afterword #1 · [\s\S]*test\/old \(fallback for test\/chat\)/);
 		assert.deepEqual(keys, []);
@@ -880,14 +887,60 @@ test("settings show fixed Sol Medium; legacy routing is ignored and unavailable 
 		available = { ...sol, thinkingLevelMap: { medium: "high" } };
 		await quit();
 		assert.deepEqual(writers, [[sol, "medium"]]);
-		assert.deepEqual(errors, Array(5).fill("pi-afterword: note was not saved (Sol medium unavailable)."));
-		assert.partialDeepStrictEqual(logs.at(-1), { outcome: "failed", failure: "Sol medium unavailable", attempts: [] });
+		assert.deepEqual(errors, Array(5).fill("pi-afterword: note was not saved (lesson model or thinking unavailable)."));
+		assert.partialDeepStrictEqual(logs.at(-1), { outcome: "failed", failure: "lesson model or thinking unavailable", attempts: [] });
 		assert.equal(query("SELECT * FROM afterwords").length, 1);
 
 		available = sol;
 		ctx.model = undefined;
 		await quit();
 		assert.deepEqual(writers, [[sol, "medium"], [sol, "medium"]], "No current session model is needed");
+
+		const esc = "\x1b", enter = "\r", down = "\x1b[B";
+		const edit = async (...inputs: string[]) => {
+			keys = [...inputs, esc];
+			screens.length = 0;
+			await command.handler("settings", ctx);
+			assert.deepEqual(keys, []);
+			return screens.at(-1)!;
+		};
+		let view = await edit(enter, ..."writer", enter, down, enter, down, enter);
+		assert.match(screens[1], /other\/vendor\/writer/);
+		assert.doesNotMatch(screens[1], /auto\/router/);
+		assert.doesNotMatch(screens[7], /test\/plain|openai-codex/);
+		assert.match(screens.at(-3)!, /low[\s\S]*high/);
+		assert.doesNotMatch(screens.at(-3)!, /medium|minimal|off/);
+		assert.match(view, /Model\s+other\/vendor\/writer/);
+		assert.match(view, /Thinking\s+high/);
+		assert.match(await edit(enter, ..."plain", esc), /Thinking\s+high/, "Cancel preserves both saved settings");
+
+		const second = SessionManager.inMemory(temp);
+		for (let i = 0; i < 10; i++) second.appendMessage({ role: "assistant", content: [{ type: "text", text: `More work ${i}` }], timestamp: Date.now(), stopReason: "stop" });
+		ctx.sessionManager = second;
+		otherEnabled = false;
+		await quit();
+		assert.equal(writers.length, 2, "Missing credentials never redirect even to available Sol");
+		assert.partialDeepStrictEqual(logs.at(-1), { writer: "other/vendor/writer", thinkingLevel: "high", attempts: [] });
+		otherEnabled = true;
+		shorten = true;
+		await quit();
+		assert.deepEqual(writers.slice(2), [[other, "high"], [other, "high"]], "Another session uses the same writer and level through shortening");
+		assert.partialDeepStrictEqual(query("SELECT * FROM afterwords ORDER BY id DESC")[0], { model: "other/vendor/writer", thinking_level: "high" });
+
+		view = await edit(enter, ..."plain", enter);
+		assert.match(view, /Thinking\s+off/);
+		second.appendMessage({ role: "user", content: "One more check", timestamp: Date.now() });
+		await quit();
+		assert.deepEqual(writers.at(-1), [plain, undefined]);
+		assert.equal(query("SELECT * FROM afterwords ORDER BY id DESC")[0].thinking_level, "off");
+
+		await edit(down, down, enter);
+		view = await edit();
+		assert.match(view, /Model\s+openai-codex\/gpt-6.2-sol/);
+		assert.match(view, /Thinking\s+medium/);
+		second.appendMessage({ role: "user", content: "After reset", timestamp: Date.now() });
+		await quit();
+		assert.deepEqual(writers.at(-1), [sol, "medium"]);
 	} finally {
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previous;
