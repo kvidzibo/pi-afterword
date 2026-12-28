@@ -1,6 +1,8 @@
 // Summarises results.jsonl: node eval/report.mjs [OUT]
 import { readFileSync } from "node:fs";
-const rows = readFileSync(`${process.argv[2] ?? "/tmp/afterword-eval"}/results.jsonl`, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+import { homedir } from "node:os";
+import { join } from "node:path";
+const rows = readFileSync(`${process.argv[2] ?? join(homedir(), ".local/state/pi-afterword/eval")}/results.jsonl`, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 const notes = rows.filter((row) => row.kind === "note"), verdicts = rows.filter((row) => row.kind === "judge" && row.ranking);
 const writers = [...new Set(notes.map((row) => row.model))].sort(), judges = [...new Set(verdicts.map((row) => row.model))].sort();
 const mean = (list) => list.reduce((sum, value) => sum + value, 0) / list.length;

@@ -135,7 +135,7 @@ function saveSettings(db: Database, previous: LessonSettings, next: LessonSettin
 }
 
 /** Pi's own request conversion when images are blocked: each run of images becomes one placeholder. */
-function withoutImages(messages: Message[]): Message[] {
+export function withoutImages(messages: Message[]): Message[] {
 	return messages.map((message) => {
 		if (message.role !== "user" && message.role !== "toolResult" || !Array.isArray(message.content) || !message.content.some((block) => block.type === "image")) return message;
 		const content = message.content.map((block) => block.type === "image" ? { type: "text" as const, text: IMAGES_BLOCKED } : block);

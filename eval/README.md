@@ -5,9 +5,9 @@ Compares models at writing afterwords. Each writer gets the same past chats, pro
 This makes paid requests and sends chats to every writer's and judge's provider. Only chats held entirely with `openai-codex` and `claude-bridge` models are used.
 
 ```sh
-OUT=/tmp/afterword-eval LIMIT=1 eval/pi.sh  # first case only
-OUT=/tmp/afterword-eval eval/pi.sh          # the rest; finished runs are kept
-node eval/report.mjs /tmp/afterword-eval
+LIMIT=1 eval/pi.sh        # first case only
+eval/pi.sh                # the rest; finished runs are kept
+node eval/report.mjs      # summary
 ```
 
 Needs `pi-claude-bridge` installed through Pi. Settings, as environment variables:
@@ -16,5 +16,4 @@ Needs `pi-claude-bridge` installed through Pi. Settings, as environment variable
 - `CASES`: chats to select on the first run (20), balanced by provider and size, at most two per project.
 - `LIMIT`: run only the first cases.
 - `CAP`: stop starting requests $3 below this estimated total cost (35).
-
-`OUT` holds private chat copies. Never commit it.
+- `OUT`: results directory (`~/.local/state/pi-afterword/eval`). It holds private chat copies; never commit it. Use a new one when changing writers or judges, and pass it to `report.mjs`.
