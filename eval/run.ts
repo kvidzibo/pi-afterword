@@ -79,7 +79,9 @@ async function ask(ctx: ExtensionContext, key: string, messages: Message[], sign
 	signal.throwIfAborted();
 	const request = ctx.modelRegistry.streamSimple(model, { messages }, { reasoning, sessionId, disableContinuation: true, transport: "sse", signal }).result();
 	// A provider may ignore the signal, so stop waiting for it too.
-	const result = await Promise.race([request, new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))]);
+	const alive = setInterval(() => {}, 1000); // Abort timers alone do not keep the process running.
+	const aborted = new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+	const result = await Promise.race([request, aborted]).finally(() => clearInterval(alive));
 	const text = result.content.filter((block) => block.type === "text").map((block) => block.text).join(" ").trim();
 	return { result, text, cost: result.usage.cost.total };
 }
@@ -135,6 +137,8 @@ Reply with only JSON: {"scores":{"A":{"truth":n,"usefulness":n,"specificity":n},
 
 export default function (pi: ExtensionAPI): void {
 	pi.registerCommand("afterword-eval", { description: "Compare lesson writers", handler: async (_args, ctx) => {
+		if (![CASES, LIMIT, CAP].every(Number.isFinite)) throw new Error("CASES, LIMIT and CAP must be numbers");
+		if ([WRITERS, JUDGES].some((models) => new Set(models).size < models.length)) throw new Error("list each model once");
 		mkdirSync(OUT, { recursive: true, mode: 0o700 });
 		const setup = JSON.stringify({ writers: WRITERS, judges: JUDGES });
 		const setupFile = join(OUT, "setup.json");
