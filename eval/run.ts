@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { Message } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels, type Message } from "@earendil-works/pi-ai";
 import { convertToLlm, getAgentDir, serializeConversation, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEADLINE_MS, INSTRUCTION, MAX_WORDS, MIN_AGENT_TURNS, RETRY_WORDS, shorten, withoutImages } from "../index.ts";
 
@@ -73,7 +73,7 @@ async function ask(ctx: ExtensionContext, key: string, messages: Message[], sign
 	const [path, reasoning] = key.split(":") as [string, "low" | "medium"];
 	const slash = path.indexOf("/");
 	let model = ctx.modelRegistry.find(path.slice(0, slash), path.slice(slash + 1));
-	if (!model) throw new Error(`unknown model ${path}`);
+	if (!model || !getSupportedThinkingLevels(model).includes(reasoning)) throw new Error(`unknown model or thinking level ${key}`);
 	// Never let the provider substitute another model.
 	if (model.compat && "allowedFallbackModels" in model.compat) model = { ...model, compat: { ...model.compat, allowedFallbackModels: [] } };
 	signal.throwIfAborted();
@@ -86,31 +86,36 @@ async function ask(ctx: ExtensionContext, key: string, messages: Message[], sign
 	return { result, text, cost: result.usage.cost.total };
 }
 
+const capped = (budget: { spent: number }) => budget.spent >= CAP - PARALLEL; // Leaves $1 per running request.
+
 /** Mirrors the request loop in ../index.ts, without its database and session checks. */
-async function write(ctx: ExtensionContext, history: Message[], key: string, capped: () => boolean) {
+async function write(ctx: ExtensionContext, history: Message[], key: string, budget: { spent: number }) {
 	const signal = AbortSignal.timeout(DEADLINE_MS);
 	const sessionId = randomUUID();
 	let messages: Message[] = [...history.map((message) => message.role === "assistant" ? { ...message, providerThinkingLevel: undefined } : message),
 		{ role: "user", content: INSTRUCTION, timestamp: Date.now() }];
 	const started = performance.now();
 	const late = () => signal.aborted || performance.now() - started >= DEADLINE_MS;
-	const attempts: { ms: number; words: number; usage: unknown; responseModel?: string; note: string }[] = [];
+	const attempts: { ms?: number; words?: number; usage?: unknown; responseModel?: string; note?: string }[] = [];
 	let cost = 0;
 	const done = (fields: object) => ({ ms: Math.round(performance.now() - started), cost, attempts, ...fields });
 	try {
 		while (true) {
 			const from = performance.now();
+			const attempt: (typeof attempts)[number] = {};
+			attempts.push(attempt);
 			const reply = await ask(ctx, key, messages, signal, sessionId);
 			const note = reply.text.replace(/\s+/gu, " ");
 			const words = note ? note.split(" ").length : 0;
 			cost += reply.cost;
-			attempts.push({ ms: Math.round(performance.now() - from), words, usage: reply.result.usage, responseModel: reply.result.responseModel, note });
+			budget.spent += reply.cost;
+			Object.assign(attempt, { ms: Math.round(performance.now() - from), words, usage: reply.result.usage, responseModel: reply.result.responseModel, note });
 			if (late()) return done({ failure: "timed out" });
 			if (reply.result.stopReason !== "stop") return done({ failure: reply.result.stopReason, detail: reply.result.errorMessage });
 			if (!note || /[\u0000-\u001f\u007f-\u009f]/u.test(note)) return done({ failure: "invalid note" });
 			if (words <= MAX_WORDS) return done(note.length > 2000 ? { failure: "invalid note" } : { note });
 			if (attempts.length > RETRY_WORDS.length) return done({ failure: "note too long" });
-			if (capped()) return done({ failure: "cost cap" });
+			if (capped(budget)) return done({ failure: "cost cap" });
 			messages = [...messages, reply.result, { role: "user", content: shorten(words, RETRY_WORDS[attempts.length - 1]), timestamp: Date.now() }];
 		}
 	} catch (error) { return done({ failure: late() ? "timed out" : "model error", detail: String(error).slice(0, 300) }); }
@@ -137,7 +142,8 @@ Reply with only JSON: {"scores":{"A":{"truth":n,"usefulness":n,"specificity":n},
 
 export default function (pi: ExtensionAPI): void {
 	pi.registerCommand("afterword-eval", { description: "Compare lesson writers", handler: async (_args, ctx) => {
-		if (![CASES, LIMIT, CAP].every(Number.isFinite)) throw new Error("CASES, LIMIT and CAP must be numbers");
+		if (![CASES, LIMIT, CAP].every((value) => Number.isFinite(value) && value >= 0)) throw new Error("CASES, LIMIT and CAP must be positive numbers or 0");
+		if (WRITERS.length > 3) throw new Error("use at most three writers");
 		if ([WRITERS, JUDGES].some((models) => new Set(models).size < models.length)) throw new Error("list each model once");
 		mkdirSync(OUT, { recursive: true, mode: 0o700 });
 		const setup = JSON.stringify({ writers: WRITERS, judges: JUDGES });
@@ -148,18 +154,16 @@ export default function (pi: ExtensionAPI): void {
 		const file = join(OUT, "results.jsonl");
 		const rows: Row[] = existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
 		const find = (kind: string, id: string, model: string) => rows.find((row) => row.kind === kind && row.case === id && row.model === model);
-		let spent = rows.reduce((sum, row) => sum + row.cost, 0);
+		const budget = { spent: rows.reduce((sum, row) => sum + row.cost, 0) };
 		const save = (row: Row) => {
 			rows.push(row);
-			spent += row.cost;
 			appendFileSync(file, `${JSON.stringify(row)}\n`, { mode: 0o600 });
-			console.log(`${row.kind} ${row.case} ${row.model} ${row.ms}ms $${row.cost.toFixed(4)} ${row.failure ?? "ok"} total=$${spent.toFixed(2)}`);
+			console.log(`${row.kind} ${row.case} ${row.model} ${row.ms}ms $${row.cost.toFixed(4)} ${row.failure ?? "ok"} total=$${budget.spent.toFixed(2)}`);
 		};
-		const capped = () => spent >= CAP - PARALLEL; // Leaves $1 per running request.
 		const pool = async (jobs: (() => Promise<void>)[]) => {
 			await Promise.all(Array.from({ length: PARALLEL }, async () => {
 				for (let job = jobs.shift(); job; job = jobs.shift()) {
-					if (capped()) { console.log(`stopped near the $${CAP} cap`); return; }
+					if (capped(budget)) { console.log(`stopped near the $${CAP} cap`); return; }
 					await job();
 				}
 			}));
@@ -171,7 +175,7 @@ export default function (pi: ExtensionAPI): void {
 		}));
 		await pool(cases.flatMap(({ id }) => [...WRITERS].sort((a, b) => hash(id + a) < hash(id + b) ? -1 : 1)
 			.filter((model) => !find("note", id, model))
-			.map((model) => async () => save({ kind: "note", case: id, model, ...await write(ctx, histories.get(id)!, model, capped) }))));
+			.map((model) => async () => save({ kind: "note", case: id, model, ...await write(ctx, histories.get(id)!, model, budget) }))));
 		await pool(cases.flatMap(({ id }) => JUDGES.filter((model) => !find("judge", id, model)).map((model) => async () => {
 			const order = WRITERS.filter((writer) => find("note", id, writer)?.note).sort((a, b) => hash(id + model + a) < hash(id + model + b) ? -1 : 1);
 			if (order.length < 2) return;
@@ -182,9 +186,10 @@ export default function (pi: ExtensionAPI): void {
 				const prompt = judgePrompt(serializeConversation(histories.get(id)!), order.map((writer) => String(find("note", id, writer)!.note)));
 				const reply = await ask(ctx, model, [{ role: "user", content: prompt, timestamp: Date.now() }], AbortSignal.timeout(JUDGE_DEADLINE_MS), randomUUID());
 				cost = reply.cost;
+				budget.spent += cost;
 				if (reply.result.stopReason !== "stop") return row({ failure: reply.result.stopReason, detail: reply.result.errorMessage });
 				const verdict = JSON.parse(reply.text.slice(reply.text.indexOf("{"), reply.text.lastIndexOf("}") + 1));
-				if ([...verdict.ranking].sort().join() !== order.map((_, i) => "ABC"[i]).join()) throw new Error("invalid ranking");
+				if (verdict.ranking.length !== order.length || order.some((_, i) => !verdict.ranking.includes("ABC"[i]))) throw new Error("invalid ranking");
 				if (order.some((_, i) => ["truth", "usefulness", "specificity"].some((key) => ![1, 2, 3, 4, 5].includes(verdict.scores?.["ABC"[i]]?.[key])))) throw new Error("invalid scores");
 				row({ ranking: verdict.ranking.map((letter: string) => order["ABC".indexOf(letter)]), scores: Object.fromEntries(order.map((writer, i) => [writer, verdict.scores["ABC"[i]]])), reason: verdict.reason });
 			} catch (error) { row({ failure: "invalid verdict", detail: String(error).slice(0, 300) }); }

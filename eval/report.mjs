@@ -17,6 +17,7 @@ for (const judge of judges) {
 	console.log(`\n${judge} (${own.length} verdicts): writer | first | mean rank | truth | usefulness | specificity`);
 	for (const writer of writers) {
 		const seen = own.filter((row) => row.order.includes(writer));
+		if (!seen.length) continue;
 		console.log([writer, seen.filter((row) => row.ranking[0] === writer).length, mean(seen.map((row) => row.ranking.indexOf(writer) + 1)).toFixed(2),
 			...["truth", "usefulness", "specificity"].map((key) => mean(seen.map((row) => row.scores[writer][key])).toFixed(2))].join(" | "));
 	}
