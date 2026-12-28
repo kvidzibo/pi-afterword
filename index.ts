@@ -5,14 +5,14 @@ import { getCurrentSystemMessage, getSupportedThinkingLevels, type Message, type
 import { convertToLlm, DynamicBorder, ExtensionSelectorComponent, getAgentDir, getSelectListTheme, getSettingsListTheme, keyHint, rawKeyHint, serializeConversation, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, fuzzyFilter, Input, ScrollView, SelectList, SettingsList, Spacer, Text, type Component, type SettingItem } from "@earendil-works/pi-tui";
 
-const MIN_AGENT_TURNS = 10;
-const DEADLINE_MS = 20_000;
+export const MIN_AGENT_TURNS = 10;
+export const DEADLINE_MS = 20_000;
 const TARGET_WORDS = 25;
-const MAX_WORDS = 30;
-const RETRY_WORDS = [20, 15]; // Each shortening retry asks for fewer words.
-const INSTRUCTION = `Afterword request: leave one durable, non-obvious lesson you learned in this conversation for future agents. Prefer a verified cause-and-fix, surprising constraint, or failed approach and why it failed. Include specific context needed to apply it. If no such lesson exists, preserve the most consequential decision and its rationale. Avoid PR status, test counts, completion summaries, and routine next steps. Aim for at most ${TARGET_WORDS} words; never exceed ${MAX_WORDS} whitespace-separated words. Reply with only the message, without a heading; do not call tools or continue other work. Do not include secrets or credentials.`;
+export const MAX_WORDS = 30;
+export const RETRY_WORDS = [20, 15]; // Each shortening retry asks for fewer words.
+export const INSTRUCTION = `Afterword request: leave one durable, non-obvious lesson you learned in this conversation for future agents. Prefer a verified cause-and-fix, surprising constraint, or failed approach and why it failed. Include specific context needed to apply it. If no such lesson exists, preserve the most consequential decision and its rationale. Avoid PR status, test counts, completion summaries, and routine next steps. Aim for at most ${TARGET_WORDS} words; never exceed ${MAX_WORDS} whitespace-separated words. Reply with only the message, without a heading; do not call tools or continue other work. Do not include secrets or credentials.`;
 const IMAGES_BLOCKED = "Image reading is disabled.";
-const shorten = (words: number, target: number) => `That lesson has ${words} words; the limit is ${MAX_WORDS}. Rewrite it in at most ${target} words, keeping the specific context needed to apply it. Reply with only the message, without a heading; do not call tools.`;
+export const shorten = (words: number, target: number) => `That lesson has ${words} words; the limit is ${MAX_WORDS}. Rewrite it in at most ${target} words, keeping the specific context needed to apply it. Reply with only the message, without a heading; do not call tools.`;
 
 type ShutdownTrigger = "quit" | "new";
 type Reason = ShutdownTrigger | "done";
@@ -135,7 +135,7 @@ function saveSettings(db: Database, previous: LessonSettings, next: LessonSettin
 }
 
 /** Pi's own request conversion when images are blocked: each run of images becomes one placeholder. */
-function withoutImages(messages: Message[]): Message[] {
+export function withoutImages(messages: Message[]): Message[] {
 	return messages.map((message) => {
 		if (message.role !== "user" && message.role !== "toolResult" || !Array.isArray(message.content) || !message.content.some((block) => block.type === "image")) return message;
 		const content = message.content.map((block) => block.type === "image" ? { type: "text" as const, text: IMAGES_BLOCKED } : block);
