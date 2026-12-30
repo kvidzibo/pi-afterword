@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.17.0
+
+- Default to **Current**: each chat's own model and thinking level write its lessons, so they can reuse the chat's prompt cache. The default was GPT-6.2 Sol Medium. Saved choices are kept; pick a fixed model in `/pi-afterword settings`. Chats on Pi virtual models or OpenRouter routing aliases get no lesson unless a fixed model is chosen.
+- Repeat the last chat request as other extensions' `context` hooks changed it, without hidden tool declarations. Before, extensions that change the prompt or tools could make a lesson miss the chat's prompt cache.
+- Say in the save message when a lesson by the chat's own model missed the prompt cache, and log each such lesson's cache use to `~/.local/state/pi-afterword/`.
+
 ## 0.16.0
 
 - Generate and shorten lessons with a dedicated model and thinking level, defaulting to GPT-6.2 Sol Medium. Full session context goes to the selected provider (OpenAI Codex by default), even for chats on other providers.
