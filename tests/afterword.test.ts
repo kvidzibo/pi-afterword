@@ -592,7 +592,7 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		await done();
 		replacedPrompt = false;
 		assert.deepEqual(requests.at(-1)!.slice(0, 2), [{ ...rewritten[0], toolsAdded: declared.slice(1) }, rewritten[1]], "Repeats the request other extensions rewrote, without hidden tools");
-		assert.deepEqual(requests.at(-1)!.slice(2, -1), convertToLlm(session.buildSessionProjection().messages).slice(-(requests.at(-1)!.length - 3)), "Adds only messages since that request");
+		assert.deepEqual(requests.at(-1)!.slice(2, -1), convertToLlm(session.buildSessionProjection().messages).slice(-2), "Adds exactly the messages since that request");
 		deleteLast();
 		handlers.get("session_compact")!({ type: "session_compact" }, ctx);
 		append("after compaction");
@@ -1027,6 +1027,11 @@ test("settings default to the chat's model for Claude and Sol Medium for others,
 		await quit();
 		assert.deepEqual(writers.at(-1), [sol, "medium"]);
 		assert.doesNotMatch(terminal.at(-1)!, /Cache miss/, "Sol never had this chat cached");
+		ctx.model = sol;
+		chatThinking = "medium";
+		append("uncached Sol chat");
+		await quit();
+		assert.match(terminal.at(-1)!, /Cache miss/, "Any lesson by the chat's own model and thinking reports a miss");
 		usage = { cost: { total: 0.01 } };
 		await edit(enter, ..."gpt-6.2-sol", enter); // Fixed, so thinking can be edited.
 		ctx.sessionManager = second;

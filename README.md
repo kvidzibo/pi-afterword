@@ -113,7 +113,7 @@ Old excluded and fallback model settings are ignored. A different chat model's
 prompt cache cannot be reused; expect the full input cost unless the lesson model
 has cached the same context.
 
-When a lesson uses the chat's own model but less than half of its first request
+When a lesson uses the chat's own model and thinking level but less than half of its first request
 was cached, the save message ends with `Cache miss: only 2k of 100k tokens were
 cached.` The lesson has been paid for by then; choose a fixed model if this keeps
 happening. See [Diagnostics](#diagnostics) for the log.
@@ -147,7 +147,7 @@ to 200 characters of the database error or of a provider error on the first
 request. Shortening requests carry the note, so their provider errors are logged by
 category only. Entries never contain note text and are not sent to the model.
 
-Lessons written by the chat's own model also add one line, hit or miss, to
+Lessons written with the chat's own model and thinking level also add one line, hit or miss, to
 `~/.local/state/pi-afterword/cache-YYYY-MM.jsonl` (or under `$XDG_STATE_HOME`):
 session ID, trigger, model, thinking level, cached and total input tokens, and cost.
 

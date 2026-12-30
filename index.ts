@@ -261,8 +261,8 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 		author ??= result;
 		attempt.stopReason = result.stopReason;
 		attempt.usage = result.usage;
-		// Only the chat's own model can reuse its cache. Providers may report no usage for failed requests.
-		if (followChat && attempts.length === 1) {
+		// Only the chat's own model and thinking can reuse its cache. Providers may report no usage for failed requests.
+		if (attempts.length === 1 && state.model && modelKey(writer) === modelKey(state.model) && thinking === state.thinking) {
 			const { input = 0, cacheRead = 0, cacheWrite = 0 } = attempt.usage ?? {};
 			const tokens = input + cacheRead + cacheWrite;
 			if (tokens) {
