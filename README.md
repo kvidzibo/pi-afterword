@@ -13,7 +13,8 @@ Requires **Pi 1.5.0+** and **Node 22.19+**. Use Pi 1.6.0+ for built-in GPT-6.2
 Sol support. Pinote is optional; its Done trigger requires pi-note 0.35.0+.
 
 **Eligible sessions send their full context to the lesson model's provider**,
-even if the chat uses a different provider. The default is OpenAI Codex.
+even if the chat uses a different provider. By default Claude chats stay with
+their own provider and all others go to OpenAI Codex.
 Browsing saved lessons does not require credentials.
 
 Before the first npm release, install from GitHub after the package PR is merged:
@@ -45,7 +46,8 @@ labels and show `unknown` for missing thinking levels or costs.
 Generation requires **10 assistant turns on the active branch**, including
 tool-call responses and compacted turns. Eligible interactive quit (including
 handled SIGTERM/SIGHUP), `/new` (outgoing session), and successful Pinote Done
-ask the configured model (default: **GPT-6.2 Sol with medium thinking**) for a lesson. The request uses the
+ask the configured model for a lesson. By default Claude chats use **their own model
+and thinking level**, and other chats use **GPT-6.2 Sol with medium thinking**. The request uses the
 session's system prompt, tools, history and session ID plus one question.
 The question and answer
 are never added to the session. The lesson aims for 25 words, never more than 30. It
@@ -63,9 +65,11 @@ it prints to the terminal.
 Skipped or already-saved conversations produce neither message.
 
 The request carries the whole session context, including thinking and images
-(unless Pi blocks images). Request-time changes Pi makes for other extensions are
-not applied: `context` and provider-payload hooks (including any redaction) and
-hidden tool declarations; they can also cost a cache miss. A system prompt an
+(unless Pi blocks images). It repeats the last chat request as other extensions'
+`context` hooks left it, without the tool declarations Pi hides, plus any newer
+messages, so the chat's prompt cache still matches. Before the first request since
+the extension loaded, compaction or `/tree` navigation, it uses the recorded session
+instead. Provider-payload hooks (including any redaction they make) are not applied. A system prompt an
 extension replaces for each run is sent like Pi does once a run has been seen since
 the extension loaded or the last `/tree` navigation; before that, the recorded
 system messages are sent.
@@ -89,6 +93,9 @@ Press `s` in the list or run `/pi-afterword settings`. Changes save immediately
 for all projects and sessions in this Pi agent directory. They never change
 your chat model or thinking level.
 
+- **Model → Auto (default):** Claude chats (any provider, matched by model ID) use
+  their own model and thinking level, because they can reuse the chat's prompt
+  cache. Other chats use `openai-codex/gpt-6.2-sol` with `medium` thinking.
 - **Model → Current:** Follow each chat's model and thinking level. The menu
   shows both current values. Afterword captures them when a lesson starts,
   so shortening uses the same pair even if you switch models in the meantime.
@@ -96,15 +103,20 @@ your chat model or thinking level.
   models keeps the previous fixed thinking level if supported, otherwise it
   selects medium or the first supported level.
 - **Thinking:** Choose a level supported by the fixed model. Non-reasoning
-  models use `off`. In Current mode this row follows the chat automatically.
-- **Reset to defaults:** Restore `openai-codex/gpt-6.2-sol` and `medium`.
+  models use `off`. With Auto or Current this row is set automatically.
+- **Reset to defaults:** Restore Auto.
 
-Pi virtual models and known OpenRouter routing aliases are excluded in both
+Pi virtual models and known OpenRouter routing aliases are excluded in all
 modes. If the model, credentials or level are unavailable, Afterword skips
 the lesson rather than switching models.
 Old excluded and fallback model settings are ignored. A different chat model's
 prompt cache cannot be reused; expect the full input cost unless the lesson model
 has cached the same context.
+
+When a lesson uses the chat's own model but less than half of its first request
+was cached, the save message ends with `Cache miss: only 2k of 100k tokens were
+cached.` The lesson has been paid for by then; choose a fixed model if this keeps
+happening. See [Diagnostics](#diagnostics) for the log.
 
 ### Reviewed marker
 
@@ -134,6 +146,10 @@ estimate (including cache reads and writes), plus the failure category and up
 to 200 characters of the database error or of a provider error on the first
 request. Shortening requests carry the note, so their provider errors are logged by
 category only. Entries never contain note text and are not sent to the model.
+
+Lessons written by the chat's own model also add one line, hit or miss, to
+`~/.local/state/pi-afterword/cache-YYYY-MM.jsonl` (or under `$XDG_STATE_HOME`):
+session ID, trigger, model, thinking level, cached and total input tokens, and cost.
 
 ```sh
 jq -c 'select(.customType == "pi-afterword") | .data' <session.jsonl>

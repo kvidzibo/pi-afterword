@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, mkdirSync, openSync, statSync, writeSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, chmodSync, closeSync, mkdirSync, openSync, statSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { getCurrentSystemMessage, getSupportedThinkingLevels, type Message, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { convertToLlm, DynamicBorder, ExtensionSelectorComponent, getAgentDir, getSelectListTheme, getSettingsListTheme, keyHint, rawKeyHint, serializeConversation, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, fuzzyFilter, Input, ScrollView, SelectList, SettingsList, Spacer, Text, type Component, type SettingItem } from "@earendil-works/pi-tui";
@@ -23,7 +24,7 @@ const newSessionNotices = new Map<string | undefined, string[]>();
 function isShutdownTrigger(reason: unknown): reason is ShutdownTrigger {
 	return reason === "quit" || reason === "new";
 }
-type Attempt = { started: number; ms?: number; stopReason?: string; words?: number; usage?: { cost?: { total?: number } } };
+type Attempt = { started: number; ms?: number; stopReason?: string; words?: number; usage?: { input?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } } };
 
 /** Pi's estimate for every request behind a note; unknown if any request lacks one. */
 function totalCost(attempts: Attempt[]): number | null {
@@ -45,9 +46,29 @@ const detail = (error: unknown) => String(error instanceof Error ? error.message
 
 const modelKey = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
 const CURRENT = "Current";
-const DEFAULTS = { model: "openai-codex/gpt-6.2-sol", thinking: "medium" };
+const AUTO = "Auto";
+const SOL = { model: "openai-codex/gpt-6.2-sol", thinking: "medium" };
+const DEFAULTS = { model: AUTO, thinking: SOL.thinking };
 type LessonSettings = typeof DEFAULTS;
-type Generation = { settings?: LessonSettings; attempts: Attempt[] };
+type Cache = { read: number; tokens: number; miss: boolean };
+type Generation = { settings?: LessonSettings; attempts: Attempt[]; cache?: Cache };
+
+/** Claude reuses its chat's prompt cache, so there its own model costs less than sending the chat to Sol. */
+function resolveAuto(settings: LessonSettings, chat: ExtensionContext["model"]): LessonSettings {
+	if (settings.model !== AUTO) return settings;
+	return chat && /claude/iu.test(chat.id) ? { model: CURRENT, thinking: CURRENT } : SOL;
+}
+
+/** One line per lesson that should reuse its chat's cache. Monthly files; a failed write never stops a lesson. */
+function logCache(data: Record<string, unknown>) {
+	try {
+		const state = process.env.XDG_STATE_HOME;
+		const folder = join(state && isAbsolute(state) ? state : join(homedir(), ".local", "state"), "pi-afterword");
+		mkdirSync(folder, { recursive: true, mode: 0o700 });
+		const time = new Date().toISOString();
+		appendFileSync(join(folder, `cache-${time.slice(0, 7)}.jsonl`), `${JSON.stringify({ time, ...data })}\n`, { mode: 0o600 });
+	} catch { /* See above. */ }
+}
 
 function levels(model: NonNullable<ExtensionContext["model"]>, followChat = false) {
 	// OpenRouter exposes its routing aliases as ordinary completion models, not Pi virtuals.
@@ -143,8 +164,12 @@ export function withoutImages(messages: Message[]): Message[] {
 	});
 }
 
+type RunOptions = { forceSystemPrompt?: string; hiddenTools?: string[] };
+/** The last chat request after other extensions' context hooks, and how many session messages it covered. */
+type SentRequest = { messages: Parameters<typeof convertToLlm>[0]; recorded: number };
+
 /** No full transcript is persisted; state-only Pinote entries do not affect the key. */
-function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, forcedPrompt: string | undefined) {
+function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, { forceSystemPrompt: forcedPrompt, hiddenTools = [] }: RunOptions = {}, request?: SentRequest) {
 	// Raw active-branch history survives compaction, resume, and extension reloads.
 	const turns = ctx.sessionManager.getBranch().filter((entry) => entry.type === "message" && entry.message.role === "assistant").length;
 	if (turns < MIN_AGENT_TURNS) return;
@@ -155,6 +180,15 @@ function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, forcedPrompt: string 
 	const conversation = serializeConversation(history);
 	if (!conversation.trim()) return;
 	const hash = createHash("sha256").update(conversation).digest("hex");
+	// Repeat what extensions made of the last request, so the provider's prompt cache still matches.
+	if (request && request.recorded <= messages.length) history = convertToLlm([...request.messages, ...messages.slice(request.recorded)]);
+	// Pi leaves hidden declarations out after every extension hook.
+	if (hiddenTools.length) history = history.map((message) => {
+		if (message.role !== "system") return message;
+		const { toolsAdded, toolsRemoved, ...rest } = message;
+		const added = toolsAdded?.filter((tool) => !hiddenTools.includes(tool.name)), removed = toolsRemoved?.filter((tool) => !hiddenTools.includes(tool.name));
+		return { ...rest, ...(added?.length ? { toolsAdded: added } : {}), ...(removed?.length ? { toolsRemoved: removed } : {}) };
+	});
 	// Like Pi, send a prompt an extension replaced for the last run instead of the recorded ones.
 	if (forcedPrompt !== undefined) {
 		const current = getCurrentSystemMessage(history);
@@ -181,12 +215,13 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	check();
 	const { history, hash, sessionId, cwd, busy } = state;
 	const { attempts } = generation;
-	const settings = await storage(async () => {
+	const saved = await storage(async () => {
 		const db = await database();
 		try { return db.prepare("SELECT id FROM afterwords WHERE session_id = ? AND context_hash = ?").get(sessionId, hash) ? undefined : readSettings(db); }
 		finally { db.close(); }
 	});
-	if (!settings) return;
+	if (!saved) return;
+	const settings = resolveAuto(saved, state.model);
 	// Resolve Current from the trigger snapshot, not a later chat or a shortening retry.
 	const followChat = settings.model === CURRENT;
 	const selected = lessonModel(ctx, settings.model, state.model);
@@ -226,6 +261,15 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 		author ??= result;
 		attempt.stopReason = result.stopReason;
 		attempt.usage = result.usage;
+		// Only the chat's own model can reuse its cache. Providers may report no usage for failed requests.
+		if (followChat && attempts.length === 1) {
+			const { input = 0, cacheRead = 0, cacheWrite = 0 } = attempt.usage ?? {};
+			const tokens = input + cacheRead + cacheWrite;
+			if (tokens) {
+				generation.cache = { read: cacheRead, tokens, miss: cacheRead < tokens / 2 };
+				logCache({ session: sessionId, trigger: reason, ...generation.settings, ...generation.cache, cost: attempt.usage?.cost?.total });
+			}
+		}
 		note = result.content.filter((block) => block.type === "text").map((block) => block.text).join(" ").replace(/\s+/gu, " ").trim();
 		attempt.words = note ? note.split(" ").length : 0;
 		check();
@@ -302,6 +346,7 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 		let settings = readSettings(storage);
 		const models = ctx.modelRegistry.getAvailable().filter((model) => levels(model).length).map(modelKey).sort();
 		const choices = (key: string) => lessonModel(ctx, key, ctx.model)?.levels ?? [];
+		const isFixed = () => settings.model !== AUTO && settings.model !== CURRENT;
 		await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
 			const header = new Text("", 1, 0);
 			const thinkingItem: SettingItem = { id: "thinking", label: "Thinking", currentValue: settings.thinking };
@@ -313,25 +358,26 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 			const list = new SettingsList([
 				{
 					id: "model", label: "Model", currentValue: settings.model,
-					description: "Current follows each chat's model and thinking. The selected provider receives the full context.",
+					description: `Auto uses a Claude chat's own model and thinking, and ${SOL.model} (${SOL.thinking}) for other chats. Current always follows the chat. The selected provider receives the full context.`,
 					submenu: (_, close) => {
-						// Keep Current beside the saved choice even in catalogs with hundreds of models.
+						// Keep Auto and Current beside the saved choice even in catalogs with hundreds of models.
 						const options = models.filter((key) => key !== settings.model);
 						if (models.includes(settings.model)) options.unshift(settings.model);
-						options.unshift(CURRENT);
+						options.unshift(AUTO, CURRENT);
 						return settingPicker(theme, keybindings, "Lesson model",
-							"Current follows the chat model and thinking level. A fixed model receives every session's full context.",
+							"Auto follows Claude chats and uses Sol for others. Current follows every chat. A fixed model receives every session's full context.",
 							options, settings.model, close, () => close());
 					},
 				},
 				thinkingItem,
 				{
 					id: "reset", label: "Reset to defaults", currentValue: "", values: [""],
-					description: `Restore ${DEFAULTS.model} with ${DEFAULTS.thinking} thinking.`,
+					description: "Restore Auto.",
 				},
 			], 3, getSettingsListTheme(), (id, value) => {
 				let next: LessonSettings;
-				if (id === "model" && value === CURRENT) next = { model: CURRENT, thinking: CURRENT };
+				if (id === "model" && value === AUTO) next = DEFAULTS;
+				else if (id === "model" && value === CURRENT) next = { model: CURRENT, thinking: CURRENT };
 				else if (id === "model") {
 					const supported = choices(value);
 					const thinking = supported.find((level) => level === settings.thinking) ??
@@ -354,16 +400,18 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 				update();
 			}, () => done());
 			const update = () => {
-				const followChat = settings.model === CURRENT;
-				const thinking = followChat ? pi.getThinkingLevel() : settings.thinking;
-				const available = choices(settings.model).some((level) => level === thinking);
+				const { model, thinking: requested } = resolveAuto(settings, ctx.model);
+				const followChat = model === CURRENT;
+				const thinking = followChat ? pi.getThinkingLevel() : requested;
+				const available = choices(model).some((level) => level === thinking);
 				const status = available ? theme.fg("muted", " · Changes save immediately") : theme.fg("warning", " · Unavailable — lessons will be skipped");
 				header.setText(theme.bold(theme.fg("accent", "Afterword settings")) + status);
-				thinkingItem.description = followChat ? "Follows the chat. Choose a fixed model to set thinking separately." :
-					"Applies to lessons and shortening retries, independently of chat settings.";
-				thinkingItem.submenu = followChat ? undefined : pickThinking;
-				list.updateValue("model", followChat && ctx.model ? `${CURRENT} (${modelKey(ctx.model)})` : settings.model);
-				list.updateValue("thinking", followChat ? `${CURRENT} (${thinking})` : thinking);
+				thinkingItem.description = isFixed() ? "Applies to lessons and shortening retries, independently of chat settings." :
+					"Set by the model choice. Choose a fixed model to set thinking separately.";
+				thinkingItem.submenu = isFixed() ? pickThinking : undefined;
+				const used = followChat ? ctx.model && modelKey(ctx.model) : model;
+				list.updateValue("model", isFixed() || !used ? settings.model : `${settings.model} (${used})`);
+				list.updateValue("thinking", isFixed() ? thinking : `${settings.model} (${thinking})`);
 				tui.requestRender();
 			};
 			const container = new Container();
@@ -560,11 +608,15 @@ export default function (pi: ExtensionAPI): void {
 	const active = new Map<string, Promise<void>>();
 	// Pi forgets a per-run replacement prompt once the run settles. It sets forceSystemPrompt on
 	// these shared options after all before_agent_start handlers; a run may still fail to start.
-	type RunOptions = { forceSystemPrompt?: string } | undefined;
-	let pendingOptions: RunOptions;
-	let runOptions: RunOptions;
+	let pendingOptions: RunOptions | undefined;
+	let runOptions: RunOptions | undefined;
+	let request: SentRequest | undefined;
 	pi.on("before_agent_start", (event) => { pendingOptions = event.systemPromptOptions; });
-	pi.on("session_tree", () => { runOptions = undefined; }); // The run belonged to the branch just left.
+	pi.on("context_with_system", (event, ctx) => {
+		request = { messages: event.messages, recorded: ctx.sessionManager.buildSessionProjection().messages.length };
+	});
+	pi.on("session_compact", () => { request = undefined; }); // Its messages were summarized.
+	pi.on("session_tree", () => { runOptions = request = undefined; }); // The run belonged to the branch just left.
 	// A real turn that starts during generation takes precedence over the afterword request.
 	const generating = new Set<AbortController>();
 	// Direct model requests bypass Pi's turn progress. Refresh OSC 9;4 at Kitty's tab animation rate.
@@ -588,7 +640,7 @@ export default function (pi: ExtensionAPI): void {
 	// Async converts snapshot/setup exceptions into registered work, not bus errors.
 	const leaveAfterword = async (ctx: ExtensionContext, reason: Reason, taskId?: number, source?: AbortSignal): Promise<void> => {
 		const deadline = performance.now() + DEADLINE_MS;
-		const state = snapshot(pi, ctx, runOptions?.forceSystemPrompt);
+		const state = snapshot(pi, ctx, runOptions, request);
 		if (!state) return Promise.resolve();
 		// Done followed by quit or /new shares in-flight work; SQLite deduplicates saved history.
 		const key = `${state.sessionId}:${state.hash}`;
@@ -642,7 +694,9 @@ export default function (pi: ExtensionAPI): void {
 			.then((note) => {
 				if (attempts.length) log(note ? "saved" : "duplicate");
 				if (!note) return;
-				const message = `Afterword saved (cost ${formatCost(totalCost(attempts))}):\n${note}`;
+				const { cache } = generation;
+				const missed = cache?.miss ? `\nCache miss: only ${Math.round(cache.read / 1000)}k of ${Math.round(cache.tokens / 1000)}k tokens were cached.` : "";
+				const message = `Afterword saved (cost ${formatCost(totalCost(attempts))}):\n${note}${missed}`;
 				if (shuttingDown === "new" || source?.reason === "new") {
 					const file = ctx.sessionManager.getSessionFile();
 					const notices = newSessionNotices.get(file) ?? [];
@@ -683,7 +737,7 @@ export default function (pi: ExtensionAPI): void {
 		unsubscribe?.();
 		lifetime = new AbortController();
 		shuttingDown = undefined;
-		pendingOptions = runOptions = undefined;
+		pendingOptions = runOptions = request = undefined;
 		if (ctx.mode !== "tui") return;
 		if (event.reason === "new") {
 			const notices = newSessionNotices.get(event.previousSessionFile);

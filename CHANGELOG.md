@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.17.0
+
+- Add **Auto**, the new default lesson model: Claude chats use their own model and thinking level, so they can reuse the chat's prompt cache; other chats still use GPT-6.2 Sol Medium. Saved Current and fixed choices are kept.
+- Repeat the last chat request as other extensions' `context` hooks changed it, without hidden tool declarations. Before, extensions that change the prompt or tools made every lesson miss a Claude chat's prompt cache.
+- Say in the save message when a lesson by the chat's own model missed the prompt cache, and log each such lesson's cache use to `~/.local/state/pi-afterword/`.
+
 ## 0.16.0
 
 - Generate and shorten lessons with a dedicated model and thinking level, defaulting to GPT-6.2 Sol Medium. Full session context goes to the selected provider (OpenAI Codex by default), even for chats on other providers.
