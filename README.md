@@ -110,8 +110,8 @@ prompt cache cannot be reused; expect the full input cost unless the lesson mode
 has cached the same context.
 
 When a lesson uses the chat's own model and thinking level but less than half of its first request
-was cached, the save message ends with `Cache miss: only 2k of 100k tokens were
-cached.` The lesson has been paid for by then; choose a fixed model if this keeps
+was cached, the save message ends with `Cache miss: only 2,000 of 100,002 tokens
+were cached.` The lesson has been paid for by then; choose a fixed model if this keeps
 happening. See [Diagnostics](#diagnostics) for the log.
 
 ### Reviewed marker

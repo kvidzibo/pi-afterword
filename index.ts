@@ -683,7 +683,7 @@ export default function (pi: ExtensionAPI): void {
 				if (attempts.length) log(note ? "saved" : "duplicate");
 				if (!note) return;
 				const { cache } = generation;
-				const missed = cache?.miss ? `\nCache miss: only ${Math.round(cache.read / 1000)}k of ${Math.round(cache.tokens / 1000)}k tokens were cached.` : "";
+				const missed = cache?.miss ? `\nCache miss: only ${cache.read.toLocaleString("en")} of ${cache.tokens.toLocaleString("en")} tokens were cached.` : "";
 				const message = `Afterword saved (cost ${formatCost(totalCost(attempts))}):\n${note}${missed}`;
 				if (shuttingDown === "new" || source?.reason === "new") {
 					const file = ctx.sessionManager.getSessionFile();

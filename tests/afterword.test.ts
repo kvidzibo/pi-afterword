@@ -1035,7 +1035,7 @@ test("settings default to the chat's model and thinking, ignore legacy routing a
 		usage = { input: 2, cacheRead: 2000, cacheWrite: 98_000, cost: { total: 0.8 } };
 		append("uncached Claude chat");
 		await quit();
-		assert.match(terminal.at(-1)!, /Cache miss: only 2k of 100k tokens were cached\.$/);
+		assert.match(terminal.at(-1)!, /Cache miss: only 2,000 of 100,002 tokens were cached\.$/);
 		const [cacheLog] = readdirSync(join(temp, "state", "pi-afterword"));
 		const lines = readFileSync(join(temp, "state", "pi-afterword", cacheLog), "utf8").trim().split("\n").map((line) => JSON.parse(line));
 		assert.partialDeepStrictEqual(lines, [{ model: "claude-bridge/claude-opus-5-6", thinking: "high", miss: false },
