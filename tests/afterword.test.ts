@@ -329,6 +329,15 @@ test("startup count is UI-only, read-only, and limited to interactive launches",
 
 // Real Pi projection and SQLite, deterministic provider only.
 const sol = { provider: "openai-codex", id: "gpt-6.2-sol", api: "openai-codex-responses", reasoning: true };
+/** Selects Sol Medium, as saved by /pi-afterword settings. */
+const chooseSol = (temp: string) => {
+	mkdirSync(join(temp, "afterword"), { recursive: true });
+	const db = new DatabaseSync(join(temp, "afterword", "afterword.db"));
+	try {
+		db.exec(`CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+			INSERT OR REPLACE INTO settings VALUES ('lesson_model', 'openai-codex/gpt-6.2-sol'), ('lesson_thinking', 'medium')`);
+	} finally { db.close(); }
+};
 const generating = "Generating afterword with openai-codex/gpt-6.2-sol (medium)…";
 
 test("afterwords survive Done and quit once, reject invalid output, and cannot save after timeout", async (t) => {
@@ -448,6 +457,7 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 		assert.equal(calls, 0, "Done and quit skip nine agent turns; abandoned branches do not count");
 		assert.deepEqual(notices.splice(0), ["Afterwords: 0"]);
 		assert.equal(existsSync(path), false, "Below the minimum does not create storage");
+		chooseSol(temp);
 		await handlers.get("session_start")!({ reason: "reload" }, ctx);
 		session.appendMessage({ role: "assistant", content: [{ type: "toolCall", id: "check", name: "bash", arguments: { command: "true" } }], timestamp: Date.now(), stopReason: "toolUse" });
 		session.appendMessage({ role: "toolResult", toolCallId: "check", toolName: "bash", content: [{ type: "text", text: "Verified queue isolation" }], isError: false, timestamp: Date.now() });
@@ -729,7 +739,7 @@ test("afterwords survive Done and quit once, reject invalid output, and cannot s
 	}
 });
 
-test("Codex payloads start at medium even after a Sol High chat", async (t) => {
+test("Codex payloads repeat the chat's effort, or start at the chosen medium after a Sol High chat", async (t) => {
 	const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-codex-responses");
 	const temp = mkdtempSync("/tmp/pi-afterword-effort-");
 	const previous = process.env.PI_CODING_AGENT_DIR;
@@ -749,7 +759,6 @@ test("Codex payloads start at medium even after a Sol High chat", async (t) => {
 		session.appendMessage({ role: "user", content: `Step ${i}`, timestamp: Date.now() });
 		session.appendMessage(reply("Checked", "high"));
 	}
-	const before = structuredClone(session.buildSessionProjection().messages);
 	const handlers = new Map<string, Function>();
 	afterword({
 		registerCommand: () => {},
@@ -777,6 +786,14 @@ test("Codex payloads start at medium even after a Sol High chat", async (t) => {
 		},
 	};
 	await handlers.get("session_shutdown")!({ reason: "new" }, ctx);
+	assert.ok(efforts.includes("high"), "Following the chat repeats its efforts, so the request matches its cache");
+	assert.equal(payloads[0].reasoning.effort, "high");
+	payloads.length = efforts.length = 0;
+	chooseSol(temp);
+	await handlers.get("session_start")!({ reason: "reload" }, { ...ctx, mode: "print" });
+	session.appendMessage({ role: "user", content: "Another step", timestamp: Date.now() });
+	const before = structuredClone(session.buildSessionProjection().messages);
+	await handlers.get("session_shutdown")!({ reason: "new" }, ctx);
 	assert.equal(payloads.length, 2, "Initial request and shortening");
 	for (const body of payloads) {
 		assert.equal(body.model, sol.id);
@@ -787,7 +804,7 @@ test("Codex payloads start at medium even after a Sol High chat", async (t) => {
 	assert.deepEqual(session.buildSessionProjection().messages, before, "Preserve the original Sol High session");
 });
 
-test("settings default to the chat's model for Claude and Sol Medium for others, ignore legacy routing and never fall back", async (t) => {
+test("settings default to the chat's model and thinking, ignore legacy routing and never fall back", async (t) => {
 	const temp = mkdtempSync("/tmp/pi-afterword-settings-test-");
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	const previousState = process.env.XDG_STATE_HOME;
@@ -871,8 +888,8 @@ test("settings default to the chat's model for Claude and Sol Medium for others,
 	try {
 		keys = ["\x1b"];
 		await command.handler(" settings ", ctx);
-		assert.match(screens[0], /Model\s+Auto \(openai-codex\/gpt-6.2-sol\)/);
-		assert.match(screens[0], /Thinking\s+Auto \(medium\)/);
+		assert.match(screens[0], /Model\s+Current \(test\/chat\)/);
+		assert.match(screens[0], /Thinking\s+Current \(off\)/);
 		assert.match(screens[0], /Reset to defaults/);
 		assert.doesNotMatch(screens[0], /Excluded model|Fallback model/);
 		assert.deepEqual(query("SELECT * FROM settings"), [], "Opening settings does not persist defaults");
@@ -881,6 +898,7 @@ test("settings default to the chat's model for Claude and Sol Medium for others,
 		try {
 			handle.exec("INSERT INTO settings VALUES ('excluded_model', 'test/chat'), ('fallback_model', 'test/old')");
 		} finally { handle.close(); }
+		chooseSol(temp);
 		await quit();
 		assert.deepEqual(writers, [[sol, "medium"]]);
 		assert.deepEqual(terminal.splice(0), [generating, "Afterword saved (cost $0.0100):\nKeep lessons independent of chat settings."]);
@@ -960,18 +978,20 @@ test("settings default to the chat's model for Claude and Sol Medium for others,
 		assert.deepEqual(writers.at(-1), [plain, undefined]);
 		assert.equal(query("SELECT * FROM afterwords ORDER BY id DESC")[0].thinking_level, "off");
 
+		ctx.model = plain;
 		await edit(down, down, enter);
 		view = await edit();
-		assert.match(view, /Model\s+Auto \(openai-codex\/gpt-6.2-sol\)/);
-		assert.match(view, /Thinking\s+Auto \(medium\)/);
+		assert.match(view, /Model\s+Current \(test\/plain\)/);
+		assert.match(view, /Thinking\s+Current \(off\)/);
 		second.appendMessage({ role: "user", content: "After reset", timestamp: Date.now() });
 		await quit();
-		assert.deepEqual(writers.at(-1), [sol, "medium"]);
+		assert.deepEqual(writers.at(-1), [plain, undefined]);
 
 		ctx.model = other;
 		chatThinking = "high";
-		view = await edit(enter, down, enter, down, enter);
-		assert.match(screens[1], /→ Auto\s+Current/, "Auto and Current lead the list");
+		await edit(enter, ..."gpt-6.2-sol", enter);
+		view = await edit(enter, "\x1b[A", enter, down, enter);
+		assert.match(screens[1], /Current\s+→ openai-codex\/gpt-6.2-sol/, "Current is directly above the saved model");
 		assert.match(view, /Model\s+Current \(other\/vendor\/writer\)/);
 		assert.match(view, /Thinking\s+Current \(high\)/);
 		assert.match(view, /Choose a fixed model/, "Thinking cannot be independently changed in Current mode");
@@ -1003,16 +1023,14 @@ test("settings default to the chat's model for Claude and Sol Medium for others,
 		await edit(enter, ..."writer", enter, down, enter, esc);
 		assert.match(screens.at(-2)!, /Lesson thinking/, "Choosing a fixed model re-enables thinking selection");
 		await edit(down, down, enter);
-		assert.match(await edit(), /Model\s+Auto \(openai-codex\/gpt-6.2-sol\)[\s\S]*Thinking\s+Auto \(medium\)/);
-
 		ctx.model = claude;
 		chatThinking = "high";
-		assert.match(await edit(), /Model\s+Auto \(claude-bridge\/claude-opus-5-6\)[\s\S]*Thinking\s+Auto \(high\)/);
+		assert.match(await edit(), /Model\s+Current \(claude-bridge\/claude-opus-5-6\)[\s\S]*Thinking\s+Current \(high\)/);
 		terminal.length = 0;
 		usage = { input: 2, cacheRead: 90_000, cacheWrite: 1000, cost: { total: 0.02 } };
 		append("cached Claude chat");
 		await quit();
-		assert.deepEqual(writers.at(-1), [claude, "high"], "Claude chats use their own model and thinking");
+		assert.deepEqual(writers.at(-1), [claude, "high"], "Reset restores the chat's own model and thinking");
 		assert.doesNotMatch(terminal.join("\n"), /Cache miss/);
 		usage = { input: 2, cacheRead: 2000, cacheWrite: 98_000, cost: { total: 0.8 } };
 		append("uncached Claude chat");
@@ -1022,7 +1040,7 @@ test("settings default to the chat's model for Claude and Sol Medium for others,
 		const lines = readFileSync(join(temp, "state", "pi-afterword", cacheLog), "utf8").trim().split("\n").map((line) => JSON.parse(line));
 		assert.partialDeepStrictEqual(lines, [{ model: "claude-bridge/claude-opus-5-6", thinking: "high", miss: false },
 			{ read: 2000, tokens: 100_002, miss: true, cost: 0.8 }]);
-		ctx.model = plain;
+		await edit(enter, ..."gpt-6.2-sol", enter);
 		append("uncached Sol lesson");
 		await quit();
 		assert.deepEqual(writers.at(-1), [sol, "medium"]);
@@ -1033,7 +1051,6 @@ test("settings default to the chat's model for Claude and Sol Medium for others,
 		await quit();
 		assert.match(terminal.at(-1)!, /Cache miss/, "Any lesson by the chat's own model and thinking reports a miss");
 		usage = { cost: { total: 0.01 } };
-		await edit(enter, ..."gpt-6.2-sol", enter); // Fixed, so thinking can be edited.
 		ctx.sessionManager = second;
 
 		// A second menu changes provider while the first still shows Sol Medium.

@@ -13,8 +13,7 @@ Requires **Pi 1.5.0+** and **Node 22.19+**. Use Pi 1.6.0+ for built-in GPT-6.2
 Sol support. Pinote is optional; its Done trigger requires pi-note 0.35.0+.
 
 **Eligible sessions send their full context to the lesson model's provider**,
-even if the chat uses a different provider. By default Claude chats stay with
-their own provider and all others go to OpenAI Codex.
+which by default is the chat's own. A fixed lesson model can be on another provider.
 Browsing saved lessons does not require credentials.
 
 Before the first npm release, install from GitHub after the package PR is merged:
@@ -46,8 +45,7 @@ labels and show `unknown` for missing thinking levels or costs.
 Generation requires **10 assistant turns on the active branch**, including
 tool-call responses and compacted turns. Eligible interactive quit (including
 handled SIGTERM/SIGHUP), `/new` (outgoing session), and successful Pinote Done
-ask the configured model for a lesson. By default Claude chats use **their own model
-and thinking level**, and other chats use **GPT-6.2 Sol with medium thinking**. The request uses the
+ask the configured model (default: **the chat's own model and thinking level**) for a lesson. The request uses the
 session's system prompt, tools, history and session ID plus one question.
 The question and answer
 are never added to the session. The lesson aims for 25 words, never more than 30. It
@@ -93,20 +91,18 @@ Press `s` in the list or run `/pi-afterword settings`. Changes save immediately
 for all projects and sessions in this Pi agent directory. They never change
 your chat model or thinking level.
 
-- **Model → Auto (default):** Claude chats (any provider, matched by model ID) use
-  their own model and thinking level, because they can reuse the chat's prompt
-  cache. Other chats use `openai-codex/gpt-6.2-sol` with `medium` thinking.
-- **Model → Current:** Follow each chat's model and thinking level. The menu
+- **Model → Current (default):** Follow each chat's model and thinking level, so
+  lessons can reuse the chat's prompt cache. The menu
   shows both current values. Afterword captures them when a lesson starts,
   so shortening uses the same pair even if you switch models in the meantime.
 - **Fixed model:** Type to filter models with configured credentials. Changing
   models keeps the previous fixed thinking level if supported, otherwise it
   selects medium or the first supported level.
 - **Thinking:** Choose a level supported by the fixed model. Non-reasoning
-  models use `off`. With Auto or Current this row is set automatically.
-- **Reset to defaults:** Restore Auto.
+  models use `off`. In Current mode this row follows the chat automatically.
+- **Reset to defaults:** Restore Current.
 
-Pi virtual models and known OpenRouter routing aliases are excluded in all
+Pi virtual models and known OpenRouter routing aliases are excluded in both
 modes. If the model, credentials or level are unavailable, Afterword skips
 the lesson rather than switching models.
 Old excluded and fallback model settings are ignored. A different chat model's

@@ -46,18 +46,10 @@ const detail = (error: unknown) => String(error instanceof Error ? error.message
 
 const modelKey = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
 const CURRENT = "Current";
-const AUTO = "Auto";
-const SOL = { model: "openai-codex/gpt-6.2-sol", thinking: "medium" };
-const DEFAULTS = { model: AUTO, thinking: SOL.thinking };
+const DEFAULTS = { model: CURRENT, thinking: CURRENT };
 type LessonSettings = typeof DEFAULTS;
 type Cache = { read: number; tokens: number; miss: boolean };
 type Generation = { settings?: LessonSettings; attempts: Attempt[]; cache?: Cache };
-
-/** Claude reuses its chat's prompt cache, so there its own model costs less than sending the chat to Sol. */
-function resolveAuto(settings: LessonSettings, chat: ExtensionContext["model"]): LessonSettings {
-	if (settings.model !== AUTO) return settings;
-	return chat && /claude/iu.test(chat.id) ? { model: CURRENT, thinking: CURRENT } : SOL;
-}
 
 /** One line per lesson that should reuse its chat's cache. Monthly files; a failed write never stops a lesson. */
 function logCache(data: Record<string, unknown>) {
@@ -215,13 +207,12 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	check();
 	const { history, hash, sessionId, cwd, busy } = state;
 	const { attempts } = generation;
-	const saved = await storage(async () => {
+	const settings = await storage(async () => {
 		const db = await database();
 		try { return db.prepare("SELECT id FROM afterwords WHERE session_id = ? AND context_hash = ?").get(sessionId, hash) ? undefined : readSettings(db); }
 		finally { db.close(); }
 	});
-	if (!saved) return;
-	const settings = resolveAuto(saved, state.model);
+	if (!settings) return;
 	// Resolve Current from the trigger snapshot, not a later chat or a shortening retry.
 	const followChat = settings.model === CURRENT;
 	const selected = lessonModel(ctx, settings.model, state.model);
@@ -237,7 +228,8 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	// The request never enters the session. Continuation state and Codex's per-session WebSocket
 	// (SSE still sends the session's cache key) stay with the real conversation.
 	// Codex can use the first historical effort as the request baseline, overriding reasoning.
-	const messagesForLesson = history.map((message) => message.role === "assistant" && message.providerThinkingLevel !== undefined
+	// Following the chat keeps it: dropping it would change the request and miss the chat's cache.
+	const messagesForLesson = followChat ? history : history.map((message) => message.role === "assistant" && message.providerThinkingLevel !== undefined
 		? { ...message, providerThinkingLevel: undefined } : message);
 	let messages: Message[] = [...messagesForLesson, { role: "user", content: INSTRUCTION, timestamp: Date.now() }];
 	const options: SimpleStreamOptions = { reasoning: thinking === "off" ? undefined : thinking, sessionId, disableContinuation: true, transport: "sse" };
@@ -346,7 +338,6 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 		let settings = readSettings(storage);
 		const models = ctx.modelRegistry.getAvailable().filter((model) => levels(model).length).map(modelKey).sort();
 		const choices = (key: string) => lessonModel(ctx, key, ctx.model)?.levels ?? [];
-		const isFixed = () => settings.model !== AUTO && settings.model !== CURRENT;
 		await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
 			const header = new Text("", 1, 0);
 			const thinkingItem: SettingItem = { id: "thinking", label: "Thinking", currentValue: settings.thinking };
@@ -358,30 +349,29 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 			const list = new SettingsList([
 				{
 					id: "model", label: "Model", currentValue: settings.model,
-					description: `Auto uses a Claude chat's own model and thinking, and ${SOL.model} (${SOL.thinking}) for other chats. Current always follows the chat. The selected provider receives the full context.`,
+					description: "Current follows each chat's model and thinking. The selected provider receives the full context.",
 					submenu: (_, close) => {
-						// Keep Auto and Current beside the saved choice even in catalogs with hundreds of models.
+						// Keep Current beside the saved choice even in catalogs with hundreds of models.
 						const options = models.filter((key) => key !== settings.model);
 						if (models.includes(settings.model)) options.unshift(settings.model);
-						options.unshift(AUTO, CURRENT);
+						options.unshift(CURRENT);
 						return settingPicker(theme, keybindings, "Lesson model",
-							"Auto follows Claude chats and uses Sol for others. Current follows every chat. A fixed model receives every session's full context.",
+							"Current follows the chat model and thinking level. A fixed model receives every session's full context.",
 							options, settings.model, close, () => close());
 					},
 				},
 				thinkingItem,
 				{
 					id: "reset", label: "Reset to defaults", currentValue: "", values: [""],
-					description: "Restore Auto.",
+					description: "Follow each chat's model and thinking.",
 				},
 			], 3, getSettingsListTheme(), (id, value) => {
 				let next: LessonSettings;
-				if (id === "model" && value === AUTO) next = DEFAULTS;
-				else if (id === "model" && value === CURRENT) next = { model: CURRENT, thinking: CURRENT };
+				if (id === "model" && value === CURRENT) next = { model: CURRENT, thinking: CURRENT };
 				else if (id === "model") {
 					const supported = choices(value);
 					const thinking = supported.find((level) => level === settings.thinking) ??
-						supported.find((level) => level === DEFAULTS.thinking) ?? supported[0];
+						supported.find((level) => level === "medium") ?? supported[0];
 					if (!thinking) {
 						update();
 						ctx.ui.notify("Lesson model unavailable.", "error");
@@ -400,18 +390,16 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 				update();
 			}, () => done());
 			const update = () => {
-				const { model, thinking: requested } = resolveAuto(settings, ctx.model);
-				const followChat = model === CURRENT;
-				const thinking = followChat ? pi.getThinkingLevel() : requested;
-				const available = choices(model).some((level) => level === thinking);
+				const followChat = settings.model === CURRENT;
+				const thinking = followChat ? pi.getThinkingLevel() : settings.thinking;
+				const available = choices(settings.model).some((level) => level === thinking);
 				const status = available ? theme.fg("muted", " · Changes save immediately") : theme.fg("warning", " · Unavailable — lessons will be skipped");
 				header.setText(theme.bold(theme.fg("accent", "Afterword settings")) + status);
-				thinkingItem.description = isFixed() ? "Applies to lessons and shortening retries, independently of chat settings." :
-					"Set by the model choice. Choose a fixed model to set thinking separately.";
-				thinkingItem.submenu = isFixed() ? pickThinking : undefined;
-				const used = followChat ? ctx.model && modelKey(ctx.model) : model;
-				list.updateValue("model", isFixed() || !used ? settings.model : `${settings.model} (${used})`);
-				list.updateValue("thinking", isFixed() ? thinking : `${settings.model} (${thinking})`);
+				thinkingItem.description = followChat ? "Follows the chat. Choose a fixed model to set thinking separately." :
+					"Applies to lessons and shortening retries, independently of chat settings.";
+				thinkingItem.submenu = followChat ? undefined : pickThinking;
+				list.updateValue("model", followChat && ctx.model ? `${CURRENT} (${modelKey(ctx.model)})` : settings.model);
+				list.updateValue("thinking", followChat ? `${CURRENT} (${thinking})` : thinking);
 				tui.requestRender();
 			};
 			const container = new Container();
