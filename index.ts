@@ -46,8 +46,15 @@ const detail = (error: unknown) => String(error instanceof Error ? error.message
 
 const modelKey = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
 const CURRENT = "Current";
-const DEFAULTS = { model: CURRENT, thinking: CURRENT };
+const AUTO = "Auto";
+const DEFAULTS = { model: AUTO, thinking: AUTO };
 type LessonSettings = typeof DEFAULTS;
+
+/** Auto follows the chat, except on Codex: its chats often miss their own cache, and Sol costs less uncached. */
+function resolveAuto(settings: LessonSettings, chat: ExtensionContext["model"]): LessonSettings {
+	if (settings.model !== AUTO) return settings;
+	return chat?.provider === "openai-codex" ? { model: "openai-codex/gpt-6.2-sol", thinking: "medium" } : { model: CURRENT, thinking: CURRENT };
+}
 type Cache = { read: number; tokens: number; miss: boolean };
 type Generation = { settings?: LessonSettings; attempts: Attempt[]; cache?: Cache };
 
@@ -163,7 +170,12 @@ type SentRequest = { messages: Parameters<typeof convertToLlm>[0]; recorded: num
 /** No full transcript is persisted; state-only Pinote entries do not affect the key. */
 function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, { forceSystemPrompt: forcedPrompt, hiddenTools = [] }: RunOptions = {}, request?: SentRequest) {
 	// Raw active-branch history survives compaction, resume, and extension reloads.
-	const turns = ctx.sessionManager.getBranch().filter((entry) => entry.type === "message" && entry.message.role === "assistant").length;
+	// Each saved note restarts the count: a few more turns rarely hold another lesson.
+	let turns = 0;
+	for (const entry of ctx.sessionManager.getBranch()) {
+		if (entry.type === "message" && entry.message.role === "assistant") turns++;
+		else if (entry.type === "custom" && entry.customType === "pi-afterword" && (entry.data as { outcome?: string } | undefined)?.outcome === "saved") turns = 0;
+	}
 	if (turns < MIN_AGENT_TURNS) return;
 	const messages = ctx.sessionManager.buildSessionProjection().messages;
 	if (!messages.some((message) => message.role === "compactionSummary" || message.role === "branchSummary" ||
@@ -207,12 +219,13 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	check();
 	const { history, hash, sessionId, cwd, busy } = state;
 	const { attempts } = generation;
-	const settings = await storage(async () => {
+	const saved = await storage(async () => {
 		const db = await database();
 		try { return db.prepare("SELECT id FROM afterwords WHERE session_id = ? AND context_hash = ?").get(sessionId, hash) ? undefined : readSettings(db); }
 		finally { db.close(); }
 	});
-	if (!settings) return;
+	if (!saved) return;
+	const settings = resolveAuto(saved, state.model);
 	// Resolve Current from the trigger snapshot, not a later chat or a shortening retry.
 	const followChat = settings.model === CURRENT;
 	const selected = lessonModel(ctx, settings.model, state.model);
@@ -338,6 +351,7 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 		let settings = readSettings(storage);
 		const models = ctx.modelRegistry.getAvailable().filter((model) => levels(model).length).map(modelKey).sort();
 		const choices = (key: string) => lessonModel(ctx, key, ctx.model)?.levels ?? [];
+		const isMode = (key: string) => key === AUTO || key === CURRENT;
 		await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
 			const header = new Text("", 1, 0);
 			const thinkingItem: SettingItem = { id: "thinking", label: "Thinking", currentValue: settings.thinking };
@@ -349,25 +363,25 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 			const list = new SettingsList([
 				{
 					id: "model", label: "Model", currentValue: settings.model,
-					description: "Current follows each chat's model and thinking. The selected provider receives the full context.",
+					description: "Auto uses Sol medium for Codex chats and each other chat's own model. The lesson's provider receives the full context.",
 					submenu: (_, close) => {
-						// Keep Current beside the saved choice even in catalogs with hundreds of models.
+						// Keep Auto and Current beside the saved choice even in catalogs with hundreds of models.
 						const options = models.filter((key) => key !== settings.model);
 						if (models.includes(settings.model)) options.unshift(settings.model);
-						options.unshift(CURRENT);
+						options.unshift(AUTO, CURRENT);
 						return settingPicker(theme, keybindings, "Lesson model",
-							"Current follows the chat model and thinking level. A fixed model receives every session's full context.",
+							"Auto uses Sol medium for Codex chats and the chat's own model and thinking otherwise. Current always follows the chat. A fixed model receives every session's full context.",
 							options, settings.model, close, () => close());
 					},
 				},
 				thinkingItem,
 				{
 					id: "reset", label: "Reset to defaults", currentValue: "", values: [""],
-					description: "Follow each chat's model and thinking.",
+					description: "Auto: Sol medium for Codex chats, otherwise the chat's model and thinking.",
 				},
 			], 3, getSettingsListTheme(), (id, value) => {
 				let next: LessonSettings;
-				if (id === "model" && value === CURRENT) next = { model: CURRENT, thinking: CURRENT };
+				if (id === "model" && isMode(value)) next = { model: value, thinking: value };
 				else if (id === "model") {
 					const supported = choices(value);
 					const thinking = supported.find((level) => level === settings.thinking) ??
@@ -390,16 +404,19 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 				update();
 			}, () => done());
 			const update = () => {
-				const followChat = settings.model === CURRENT;
-				const thinking = followChat ? pi.getThinkingLevel() : settings.thinking;
-				const available = choices(settings.model).some((level) => level === thinking);
+				const mode = isMode(settings.model);
+				const resolved = resolveAuto(settings, ctx.model);
+				const followChat = resolved.model === CURRENT;
+				const thinking = followChat ? pi.getThinkingLevel() : resolved.thinking;
+				const model = followChat ? ctx.model && modelKey(ctx.model) : resolved.model;
+				const available = choices(resolved.model).some((level) => level === thinking);
 				const status = available ? theme.fg("muted", " · Changes save immediately") : theme.fg("warning", " · Unavailable — lessons will be skipped");
 				header.setText(theme.bold(theme.fg("accent", "Afterword settings")) + status);
-				thinkingItem.description = followChat ? "Follows the chat. Choose a fixed model to set thinking separately." :
+				thinkingItem.description = mode ? "Set by the model choice. Choose a fixed model to set thinking separately." :
 					"Applies to lessons and shortening retries, independently of chat settings.";
-				thinkingItem.submenu = followChat ? undefined : pickThinking;
-				list.updateValue("model", followChat && ctx.model ? `${CURRENT} (${modelKey(ctx.model)})` : settings.model);
-				list.updateValue("thinking", followChat ? `${CURRENT} (${thinking})` : thinking);
+				thinkingItem.submenu = mode ? undefined : pickThinking;
+				list.updateValue("model", mode && model ? `${settings.model} (${model})` : settings.model);
+				list.updateValue("thinking", mode ? `${settings.model} (${thinking})` : thinking);
 				tui.requestRender();
 			};
 			const container = new Container();
@@ -604,9 +621,12 @@ export default function (pi: ExtensionAPI): void {
 		request = { messages: event.messages, recorded: ctx.sessionManager.buildSessionProjection().messages.length };
 	});
 	pi.on("session_compact", () => { request = undefined; }); // Its messages were summarized.
-	pi.on("session_tree", () => { runOptions = request = undefined; }); // The run belonged to the branch just left.
 	// A real turn that starts during generation takes precedence over the afterword request.
 	const generating = new Set<AbortController>();
+	pi.on("session_tree", () => { // The run and any unfinished lesson belonged to the branch just left.
+		runOptions = request = undefined;
+		for (const controller of generating) controller.abort();
+	});
 	// Direct model requests bypass Pi's turn progress. Refresh OSC 9;4 at Kitty's tab animation rate.
 	let progress: ReturnType<typeof setInterval> | "agent" | undefined;
 	const stopProgress = (handoff = false) => {
@@ -630,8 +650,8 @@ export default function (pi: ExtensionAPI): void {
 		const deadline = performance.now() + DEADLINE_MS;
 		const state = snapshot(pi, ctx, runOptions, request);
 		if (!state) return Promise.resolve();
-		// Done followed by quit or /new shares in-flight work; SQLite deduplicates saved history.
-		const key = `${state.sessionId}:${state.hash}`;
+		// Done followed by quit or /new shares in-flight work, even if Done added messages meanwhile.
+		const key = state.sessionId;
 		if (active.has(key)) return active.get(key)!;
 		const controller = new AbortController();
 		const signal = AbortSignal.any([controller.signal, lifetime.signal]);
