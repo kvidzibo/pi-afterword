@@ -441,6 +441,9 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 	} finally { db?.close(); }
 }
 
+/** Closing a terminal ends stdin just before SIGHUP arrives. Without other work, Node would exit in between. */
+const awaitSignal = () => { setTimeout(() => {}, 1000); };
+
 export default function (pi: ExtensionAPI): void {
 	if (process.env.PI_DELEGATE_CHILD === "1" || process.env.PI_REVIEW_WRAPPER_ACTIVE === "1") return;
 	pi.registerCommand("pi-afterword", {
@@ -749,6 +752,7 @@ export default function (pi: ExtensionAPI): void {
 		shuttingDown = undefined;
 		pendingOptions = runOptions = request = undefined;
 		if (ctx.mode !== "tui") return;
+		process.stdin.once("end", awaitSignal);
 		if (event.reason === "new") {
 			const notices = newSessionNotices.get(event.previousSessionFile);
 			if (notices) {
@@ -786,12 +790,28 @@ export default function (pi: ExtensionAPI): void {
 		try {
 			if (isShutdownTrigger(event.reason) && ctx.mode === "tui") {
 				shuttingDown = event.reason;
-				await leaveAfterword(ctx, event.reason);
+				// After a signal the terminal may be gone, and Pi exits 5 s after the first failed write: hold all output back.
+				const { write } = process.stdout;
+				const shown = progress;
+				const signaled = event.reason === "quit" && process.stdin.isRaw;
+				if (signaled) process.stdout.write = (...args: unknown[]) => {
+					const written = args.at(-1);
+					if (typeof written === "function") process.nextTick(written);
+					return true;
+				};
+				try { await leaveAfterword(ctx, event.reason); }
+				finally {
+					if (signaled) {
+						process.stdout.write = write;
+						progress ??= shown; // Its clearing was held back too.
+					}
+				}
 			}
 		} catch {
 			console.error("pi-afterword: note was not saved (session context unavailable).");
 		} finally {
 			lifetime.abort();
+			process.stdin.off("end", awaitSignal);
 			stopProgress();
 			unsubscribe?.();
 			unsubscribe = undefined;

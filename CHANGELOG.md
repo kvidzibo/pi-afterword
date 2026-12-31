@@ -1,8 +1,12 @@
 # Changelog
 
-## 0.18.3
+## 0.18.5
 
 - Make the `/pi-afterword` list respond instantly. Before, every screen update wrapped every saved note again, so with about 3,250 notes an arrow key took 0.2–0.3 seconds, and other screen activity kept a CPU core busy.
+
+## 0.18.4
+
+- Save the lesson when the terminal window closes or the computer shuts down. Before, Pi could exit before asking for it, or 5 seconds later without saving it. Nothing is shown while Pi waits for the lesson after a signal; if the terminal is still open, the saved note is printed as before.
 
 ## 0.18.2
 
