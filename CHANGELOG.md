@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.4
+
+- Save the lesson when the terminal window closes or the computer shuts down. Before, Pi could exit before asking for it, or 5 seconds later without saving it. Nothing is shown while Pi waits for the lesson after a signal; if the terminal is still open, the saved note is printed as before.
+
 ## 0.18.2
 
 - Ask the writer to answer without deliberating. Claude chats at `max` thinking waited a median of 8.6 seconds for a lesson, mostly for reasoning. The thinking level stays the same, so lessons still reuse the chat's prompt cache.
