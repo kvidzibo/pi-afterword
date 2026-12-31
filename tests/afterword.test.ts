@@ -776,6 +776,10 @@ test("another note in the same chat needs ten more agent turns", async (t) => {
 	};
 	await handlers.get("session_start")!({ reason: "startup" }, ctx);
 	work(10);
+	for (const entry of session.getBranch()) entry.timestamp = new Date(performance.timeOrigin - 1000).toISOString();
+	await quit();
+	assert.equal(calls, 0, "Turns from before this Pi process do not count");
+	work(10);
 	const reply = respond;
 	respond = async () => { throw new Error("offline"); };
 	await quit();

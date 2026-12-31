@@ -169,11 +169,12 @@ type SentRequest = { messages: Parameters<typeof convertToLlm>[0]; recorded: num
 
 /** No full transcript is persisted; state-only Pinote entries do not affect the key. */
 function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, { forceSystemPrompt: forcedPrompt, hiddenTools = [] }: RunOptions = {}, request?: SentRequest) {
-	// Raw active-branch history survives compaction, resume, and extension reloads.
+	// Raw active-branch history survives compaction and extension reloads.
+	// Turns from before this Pi process do not count: resuming a chat is not new work.
 	// Each saved note restarts the count: a few more turns rarely hold another lesson.
 	let turns = 0;
 	for (const entry of ctx.sessionManager.getBranch()) {
-		if (entry.type === "message" && entry.message.role === "assistant") turns++;
+		if (entry.type === "message" && entry.message.role === "assistant" && Date.parse(entry.timestamp) >= performance.timeOrigin) turns++;
 		else if (entry.type === "custom" && entry.customType === "pi-afterword" && (entry.data as { outcome?: string } | undefined)?.outcome === "saved") turns = 0;
 	}
 	if (turns < MIN_AGENT_TURNS) return;

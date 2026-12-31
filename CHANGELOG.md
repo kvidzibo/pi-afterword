@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.1
+
+- Count only assistant turns made since Pi started. Before, resuming an old chat without a saved note and quitting wrote and paid for a note without any new work. After a crash or a failed note, a resumed chat also needs 10 new turns.
+
 ## 0.18.0
 
 - Default to **Auto**: GPT-6.2 Sol Medium writes lessons for OpenAI Codex chats, and each other chat's own model and thinking level write its lessons. Codex lessons often missed their chat's prompt cache, and Sol costs less without it. Saved choices are kept; pick **Current** in `/pi-afterword settings` to follow every chat.

@@ -43,7 +43,8 @@ estimate for all requests behind the note. Older notes retain any fallback
 labels and show `unknown` for missing thinking levels or costs.
 
 Generation requires **10 assistant turns on the active branch**, including
-tool-call responses and compacted turns, and 10 more after each saved note. Eligible interactive quit (including
+tool-call responses and compacted turns, and 10 more after each saved note. Only
+turns made since Pi started count, so a resumed chat needs 10 new ones. Eligible interactive quit (including
 handled SIGTERM/SIGHUP), `/new` (outgoing session), and successful Pinote Done
 ask the configured model (default: **GPT-6.2 Sol Medium for Codex chats, otherwise
 the chat's own model and thinking level**) for a lesson. The request uses the
@@ -79,7 +80,8 @@ a request to shorten it to at most 20 words, then 15 if it is still over 30. All
 requests share one 20-second deadline. Empty, incomplete or still-oversized responses
 are rejected.
 Done followed by `/new` or quit records one note: another needs 10 more assistant
-turns. A failed attempt does not count, so the next trigger tries again.
+turns. A failed attempt does not count, so the next trigger tries again while Pi
+stays open.
 
 Reload, resuming or forking a session, delegated/review children, short conversations
 and noninteractive runs do not generate notes. Crashes, SIGKILL, power loss or
