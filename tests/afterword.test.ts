@@ -817,6 +817,68 @@ test("another note in the same chat needs ten more agent turns", async (t) => {
 	assert.equal(calls, 3, "Ten more turns allow another note");
 });
 
+test("closing the terminal keeps Pi alive for the lesson without writing to it", async (t) => {
+	const temp = mkdtempSync("/tmp/pi-afterword-close-");
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	const { isTTY, write } = process.stdout;
+	const { isRaw } = process.stdin;
+	process.env.PI_CODING_AGENT_DIR = temp;
+	t.after(() => {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		process.stdout.isTTY = isTTY;
+		process.stdin.isRaw = isRaw;
+		process.stdout.write = write;
+		rmSync(temp, { recursive: true, force: true });
+	});
+	choose(temp);
+	const session = SessionManager.inMemory(temp);
+	const handlers = new Map<string, Function>();
+	afterword({
+		registerCommand: () => {},
+		on: (event: string, handler: Function) => handlers.set(event, handler),
+		events: { on: () => () => {} },
+		getSettings: () => ({ terminal: { showTerminalProgress: true } }), getThinkingLevel: () => "high", appendEntry: () => {},
+	});
+	let calls = 0;
+	const ctx = {
+		mode: "tui", model: sol, cwd: temp, sessionManager: session, isIdle: () => true,
+		ui: { notify: (message: string) => process.stdout.write(message) }, // Pi's screen updates end up here.
+		modelRegistry: { find: () => sol, hasConfiguredAuth: () => true, streamSimple: () => {
+			calls++;
+			return { result: async () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "A lesson." }] }) };
+		} },
+	};
+	const written: unknown[] = [];
+	const leave = async (reason: string) => {
+		for (let i = 0; i < 10; i++) session.appendMessage({ role: "assistant", content: [{ type: "text", text: `Step ${i}` }], timestamp: Date.now(), stopReason: "stop" });
+		const terminal = (chunk: unknown) => { written.push(chunk); return true; };
+		process.stdout.write = terminal;
+		try {
+			await handlers.get("session_shutdown")!({ reason }, ctx);
+			assert.equal(process.stdout.write, terminal, "Output works again afterwards");
+		} finally { process.stdout.write = write; }
+		return written.splice(0).join("");
+	};
+	const start = (reason: string) => handlers.get("session_start")!({ reason }, ctx);
+	process.stdout.isTTY = true;
+	process.stdin.isRaw = true; // Pi restores the terminal only after a signal shutdown's handlers.
+	const listeners = process.stdin.listenerCount("end");
+	await start("resume");
+	assert.match(await leave("new"), /Generating afterword/, "/new still reports progress");
+	assert.equal(process.stdin.listenerCount("end"), listeners, "Sessions leave no listeners behind");
+	await start("resume");
+	const timers = () => process.getActiveResourcesInfo().filter((name) => name === "Timeout").length;
+	const before = timers();
+	process.stdin.emit("end");
+	assert.ok(timers() > before, "Pi stays alive between the end of input and SIGHUP");
+	await start("resume");
+	assert.equal(await leave("quit"), "", "A write to a closed terminal would make Pi exit before the lesson is saved");
+	assert.equal(calls, 2);
+	const db = new DatabaseSync(join(temp, "afterword", "afterword.db"), { readOnly: true });
+	try { assert.equal(db.prepare("SELECT COUNT(*) AS count FROM afterwords").get()!.count, 2); } finally { db.close(); }
+});
+
 test("Codex payloads repeat the chat's effort, or start at the chosen medium after a Sol High chat", async (t) => {
 	const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-codex-responses");
 	const temp = mkdtempSync("/tmp/pi-afterword-effort-");

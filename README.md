@@ -45,7 +45,7 @@ labels and show `unknown` for missing thinking levels or costs.
 Generation requires **10 assistant turns on the active branch**, including
 tool-call responses and compacted turns, and 10 more after each saved note. Only
 turns made since Pi started count, so a resumed chat needs 10 new ones. Eligible interactive quit (including
-handled SIGTERM/SIGHUP), `/new` (outgoing session), and successful Pinote Done
+SIGTERM and closing the terminal), `/new` (outgoing session), and successful Pinote Done
 ask the configured model (default: **GPT-6.2 Sol Medium for Codex chats, otherwise
 the chat's own model and thinking level**) for a lesson. The request uses the
 session's system prompt, tools, history and session ID plus one question.
@@ -57,7 +57,8 @@ agent turn is skipped (`agent busy`), and a turn that starts during generation
 interrupts it: a request with the session's ID could disturb that turn. `/tree`
 navigation also interrupts it, so a lesson never counts for another branch.
 
-When a request starts, Pi shows the lesson model and thinking level. The terminal tab shows
+When a request starts, Pi shows the lesson model and thinking level, except after SIGTERM or
+closing the terminal: a failed write would make Pi exit before the lesson is saved. The terminal tab shows
 progress during generation in Kitty or when Pi's `terminal.showTerminalProgress`
 is enabled. Set it to `false` to disable tab progress even in Kitty.
 After SQLite commits a new note, Pi prints `Afterword saved (cost $…):` followed
