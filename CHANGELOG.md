@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.2
+
+- Ask the writer to answer without deliberating. Claude chats at `max` thinking waited a median of 8.6 seconds for a lesson, mostly for reasoning. The thinking level stays the same, so lessons still reuse the chat's prompt cache.
+
 ## 0.18.1
 
 - Count only assistant turns made since Pi started. Before, resuming an old chat without a saved note and quitting wrote and paid for a note without any new work. After a crash or a failed note, a resumed chat also needs 10 new turns.
