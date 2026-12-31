@@ -93,6 +93,15 @@ test("command browses saved messages across projects without generating or modif
 						assert.deepEqual([...initial.matchAll(/#(\d+) ·/g)].map((match) => Number(match[1])), [7, 6, 5, 4, 3, 2, 1]);
 						for (let i = 1; i <= 7; i++) assert.ok(compact(initial).includes(compact(note(i))), `Full text of note ${i}, including beyond 60 characters`);
 						assert.doesNotMatch(initial, /…|\.\.\./, "No preview ellipsis");
+						const unselected = () => component.render(100).find((line: string) => line.includes("Message 6:"));
+						const dark = unselected();
+						themeModule.initTheme("light");
+						component.invalidate();
+						const light = unselected();
+						themeModule.initTheme("dark");
+						component.invalidate();
+						assert.notEqual(light, dark, "Unselected notes follow a theme change");
+						assert.equal(unselected(), dark);
 					}
 					terminal.rows = 24;
 					const returned = component.render(60);
