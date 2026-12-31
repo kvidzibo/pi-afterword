@@ -820,15 +820,20 @@ test("another note in the same chat needs ten more agent turns", async (t) => {
 test("closing the terminal keeps Pi alive for the lesson without writing to it", async (t) => {
 	const temp = mkdtempSync("/tmp/pi-afterword-close-");
 	const previous = process.env.PI_CODING_AGENT_DIR;
-	const { isTTY, write } = process.stdout;
+	const written: string[] = [];
+	const write = (chunk: string, done?: () => void) => { written.push(chunk); done?.(); return true; };
+	// A stand-in: holding back the real stdout would also drop the test runner's reports.
+	const stdout = Object.getOwnPropertyDescriptor(process, "stdout")!;
+	Object.defineProperty(process, "stdout", { configurable: true, value: { isTTY: true, write } });
 	const { isRaw } = process.stdin;
+	const exits = process.listeners("exit");
 	process.env.PI_CODING_AGENT_DIR = temp;
 	t.after(() => {
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previous;
-		process.stdout.isTTY = isTTY;
+		Object.defineProperty(process, "stdout", stdout);
 		process.stdin.isRaw = isRaw;
-		process.stdout.write = write;
+		for (const listener of process.listeners("exit")) if (!exits.includes(listener)) process.off("exit", listener); // Prints the note.
 		rmSync(temp, { recursive: true, force: true });
 	});
 	choose(temp);
@@ -846,28 +851,26 @@ test("closing the terminal keeps Pi alive for the lesson without writing to it",
 		ui: { notify: (message: string) => process.stdout.write(message) }, // Pi's screen updates end up here.
 		modelRegistry: { find: () => sol, hasConfiguredAuth: () => true, streamSimple: () => {
 			calls++;
-			return { result: async () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "A lesson." }] }) };
+			return { result: async () => {
+				await new Promise<void>((resolve) => process.stdout.write("", () => resolve())); // Held-back writes still complete.
+				return { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "A lesson." }] };
+			} };
 		} },
 	};
-	const written: unknown[] = [];
 	const leave = async (reason: string) => {
 		for (let i = 0; i < 10; i++) session.appendMessage({ role: "assistant", content: [{ type: "text", text: `Step ${i}` }], timestamp: Date.now(), stopReason: "stop" });
-		const terminal = (chunk: unknown) => { written.push(chunk); return true; };
-		process.stdout.write = terminal;
-		try {
-			await handlers.get("session_shutdown")!({ reason }, ctx);
-			assert.equal(process.stdout.write, terminal, "Output works again afterwards");
-		} finally { process.stdout.write = write; }
+		await handlers.get("session_shutdown")!({ reason }, ctx);
+		assert.equal(process.stdout.write, write, "Output works again afterwards");
 		return written.splice(0).join("");
 	};
 	const start = (reason: string) => handlers.get("session_start")!({ reason }, ctx);
-	process.stdout.isTTY = true;
 	process.stdin.isRaw = true; // Pi restores the terminal only after a signal shutdown's handlers.
 	const listeners = process.stdin.listenerCount("end");
 	await start("resume");
 	assert.match(await leave("new"), /Generating afterword/, "/new still reports progress");
 	assert.equal(process.stdin.listenerCount("end"), listeners, "Sessions leave no listeners behind");
 	await start("resume");
+	assert.equal(process.stdin.listenerCount("end"), listeners + 1);
 	const timers = () => process.getActiveResourcesInfo().filter((name) => name === "Timeout").length;
 	const before = timers();
 	process.stdin.emit("end");

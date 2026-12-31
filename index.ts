@@ -793,7 +793,11 @@ export default function (pi: ExtensionAPI): void {
 				const { write } = process.stdout;
 				const shown = progress;
 				const signaled = event.reason === "quit" && process.stdin.isRaw;
-				if (signaled) process.stdout.write = () => true;
+				if (signaled) process.stdout.write = (...args: unknown[]) => {
+					const written = args.at(-1);
+					if (typeof written === "function") process.nextTick(written);
+					return true;
+				};
 				try { await leaveAfterword(ctx, event.reason); }
 				finally {
 					if (signaled) {
