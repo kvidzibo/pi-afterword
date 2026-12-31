@@ -43,9 +43,10 @@ estimate for all requests behind the note. Older notes retain any fallback
 labels and show `unknown` for missing thinking levels or costs.
 
 Generation requires **10 assistant turns on the active branch**, including
-tool-call responses and compacted turns. Eligible interactive quit (including
+tool-call responses and compacted turns, and 10 more after each saved note. Eligible interactive quit (including
 handled SIGTERM/SIGHUP), `/new` (outgoing session), and successful Pinote Done
-ask the configured model (default: **the chat's own model and thinking level**) for a lesson. The request uses the
+ask the configured model (default: **GPT-6.2 Sol Medium for Codex chats, otherwise
+the chat's own model and thinking level**) for a lesson. The request uses the
 session's system prompt, tools, history and session ID plus one question.
 The question and answer
 are never added to the session. The lesson aims for 25 words, never more than 30. It
@@ -76,8 +77,8 @@ A note over 30 words is never cut: the same conversation continues with the note
 a request to shorten it to at most 20 words, then 15 if it is still over 30. All
 requests share one 20-second deadline. Empty, incomplete or still-oversized responses
 are rejected.
-Identical conversation text in the same session is recorded once, including Done
-followed by `/new` or quit.
+Done followed by `/new` or quit records one note: another needs 10 more assistant
+turns. A failed attempt does not count, so the next trigger tries again.
 
 Reload, resuming or forking a session, delegated/review children, short conversations
 and noninteractive runs do not generate notes. Crashes, SIGKILL, power loss or
@@ -91,7 +92,10 @@ Press `s` in the list or run `/pi-afterword settings`. Changes save immediately
 for all projects and sessions in this Pi agent directory. They never change
 your chat model or thinking level.
 
-- **Model → Current (default):** Follow each chat's model and thinking level, so
+- **Model → Auto (default):** Use GPT-6.2 Sol Medium for OpenAI Codex chats and
+  Current for all others. Codex lessons often miss their chat's prompt cache, and
+  Sol costs less without it.
+- **Model → Current:** Follow each chat's model and thinking level, so
   lessons can reuse the chat's prompt cache. The menu
   shows both current values. Afterword captures them when a lesson starts,
   so shortening uses the same pair even if you switch models in the meantime.
@@ -99,11 +103,11 @@ your chat model or thinking level.
   models keeps the previous fixed thinking level if supported, otherwise it
   selects medium or the first supported level.
 - **Thinking:** Choose a level supported by the fixed model. Non-reasoning
-  models use `off`. In Current mode this row follows the chat automatically.
-- **Reset to defaults:** Restore Current.
+  models use `off`. In Auto and Current modes this row is set automatically.
+- **Reset to defaults:** Restore Auto.
 
-Pi virtual models and known OpenRouter routing aliases are excluded in both
-modes. If the model, credentials or level are unavailable, Afterword skips
+Pi virtual models and known OpenRouter routing aliases are excluded in every
+mode. If the model, credentials or level are unavailable, Afterword skips
 the lesson rather than switching models.
 Old excluded and fallback model settings are ignored. A different chat model's
 prompt cache cannot be reused; expect the full input cost unless the lesson model

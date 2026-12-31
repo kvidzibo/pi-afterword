@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.18.0
+
+- Default to **Auto**: GPT-6.2 Sol Medium writes lessons for OpenAI Codex chats, and each other chat's own model and thinking level write its lessons. Codex lessons often missed their chat's prompt cache, and Sol costs less without it. Saved choices are kept; pick **Current** in `/pi-afterword settings` to follow every chat.
+- Require 10 more assistant turns after a saved note before writing another in the same chat. Before, quitting after Pinote Done wrote and paid for a second note without any new work.
+
 ## 0.17.0
 
 - Default to **Current**: each chat's own model and thinking level write its lessons, so they can reuse the chat's prompt cache. The default was GPT-6.2 Sol Medium. Saved choices are kept; pick a fixed model in `/pi-afterword settings`. Chats on Pi virtual models or OpenRouter routing aliases get no lesson unless a fixed model is chosen.
