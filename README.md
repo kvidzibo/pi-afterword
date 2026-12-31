@@ -53,7 +53,8 @@ are never added to the session. The lesson aims for 25 words, never more than 30
 prefers verified causes/fixes, surprising constraints or failed approaches;
 otherwise it records an important decision and its rationale. Done during a running
 agent turn is skipped (`agent busy`), and a turn that starts during generation
-interrupts it: a request with the session's ID could disturb that turn.
+interrupts it: a request with the session's ID could disturb that turn. `/tree`
+navigation also interrupts it, so a lesson never counts for another branch.
 
 When a request starts, Pi shows the lesson model and thinking level. The terminal tab shows
 progress during generation in Kitty or when Pi's `terminal.showTerminalProgress`

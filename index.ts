@@ -621,9 +621,12 @@ export default function (pi: ExtensionAPI): void {
 		request = { messages: event.messages, recorded: ctx.sessionManager.buildSessionProjection().messages.length };
 	});
 	pi.on("session_compact", () => { request = undefined; }); // Its messages were summarized.
-	pi.on("session_tree", () => { runOptions = request = undefined; }); // The run belonged to the branch just left.
 	// A real turn that starts during generation takes precedence over the afterword request.
 	const generating = new Set<AbortController>();
+	pi.on("session_tree", () => { // The run and any unfinished lesson belonged to the branch just left.
+		runOptions = request = undefined;
+		for (const controller of generating) controller.abort();
+	});
 	// Direct model requests bypass Pi's turn progress. Refresh OSC 9;4 at Kitty's tab animation rate.
 	let progress: ReturnType<typeof setInterval> | "agent" | undefined;
 	const stopProgress = (handoff = false) => {

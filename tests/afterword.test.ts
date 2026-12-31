@@ -793,6 +793,18 @@ test("another note in the same chat needs ten more agent turns", async (t) => {
 	assert.equal(calls, 2, "A failed note does not restart the count, and quit shares Done's request even after Done adds a message");
 	respond = reply;
 	await quit();
+	const noted = session.getLeafId()!;
+	work(10);
+	finish = undefined!;
+	respond = () => new Promise((resolve) => { finish = async () => resolve(await reply()); });
+	complete({ taskId: 1, signal: new AbortController().signal, waitUntil: (promise: Promise<unknown>) => { completing = promise; } });
+	for (let i = 0; i < 100 && !finish; i++) await nextTick();
+	session.branch(noted);
+	handlers.get("session_tree")!({ type: "session_tree" }, ctx);
+	await completing;
+	assert.equal(session.getEntries().at(-1).data.failure, "interrupted", "A lesson from the branch just left never counts for the new one");
+	calls = 2;
+	respond = reply;
 	work(9);
 	await quit();
 	assert.equal(calls, 2, "Messages and nine turns since the saved note are not enough");
