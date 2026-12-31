@@ -478,6 +478,7 @@ export default function (pi: ExtensionAPI): void {
 					let starts: number[] = [];
 					let previousWidth: number | undefined;
 					let previousHeight: number | undefined;
+					let wrapped: string[][] = []; // Unselected notes at the last width. Wrapping them all again takes longer than a frame.
 					let revealSelection = markerChanged;
 					markerChanged = false;
 					const border = () => new DynamicBorder((text) => theme.fg("border", text));
@@ -509,17 +510,17 @@ export default function (pi: ExtensionAPI): void {
 							const indent = Math.min(3, Math.max(0, width - 1));
 							const lines: string[] = [];
 							starts = [];
+							if (width !== previousWidth) wrapped = [];
 							// SelectList truncates rows; Text supplies full, terminal-column-aware wrapping instead.
-							for (const [i, row] of notes.entries()) {
-								starts.push(lines.length);
-								const active = i === selected;
+							const wrap = (i: number, active: boolean) => {
+								const row = notes[i];
 								const label = theme.fg(active ? "accent" : "muted", `#${row.id} · ${String(row.created_at).slice(0, 16).replace("T", " ")} · ${row.model}${row.fallback_for ? ` (fallback for ${row.fallback_for})` : ""} · thinking: ${row.thinking_level ?? "unknown"} · cost: ${formatCost(row.cost)}${Number(row.id) > reviewed ? "" : " · reviewed"}`);
 								const text = new Text(`${label}\n${theme.fg(active ? "accent" : "text", String(row.note))}`, 0, 0);
-								for (const [j, line] of text.render(width - indent).entries()) {
-									const prefix = active && j === 0 && indent === 3 ? theme.fg("accent", " → ") : " ".repeat(indent);
-									lines.push(prefix + line);
-								}
-								lines.push("");
+								return [...text.render(width - indent).map((line, j) => (active && j === 0 && indent === 3 ? theme.fg("accent", " → ") : " ".repeat(indent)) + line), ""];
+							};
+							for (let i = 0; i < notes.length; i++) {
+								starts.push(lines.length);
+								lines.push(...(i === selected ? wrap(i, true) : wrapped[i] ??= wrap(i, false)));
 							}
 							starts.push(lines.length);
 							scroll.updateLayout(lines.length, height, () => tui.requestRender());
@@ -536,7 +537,7 @@ export default function (pi: ExtensionAPI): void {
 							listTop = scroll.scrollTop;
 							return [...above, ...lines.slice(listTop, listTop + height), ...below];
 						},
-						invalidate() {},
+						invalidate() { wrapped = []; }, // The theme may have changed.
 						handleInput(data: string) {
 							if (keybindings.matches(data, "tui.select.cancel")) { done(undefined); return; }
 							if (keybindings.matches(data, "tui.select.confirm")) { done(selected); return; }

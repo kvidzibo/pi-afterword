@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.3
+
+- Make the `/pi-afterword` list respond instantly. Before, every screen update wrapped every saved note again, so with about 3,250 notes an arrow key took 0.2–0.3 seconds, and other screen activity kept a CPU core busy.
+
 ## 0.18.2
 
 - Ask the writer to answer without deliberating. Claude chats at `max` thinking waited a median of 8.6 seconds for a lesson, mostly for reasoning. The thinking level stays the same, so lessons still reuse the chat's prompt cache.
