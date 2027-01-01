@@ -2,12 +2,17 @@ import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, closeSync, mkdirSync, openSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { getCurrentSystemMessage, getSupportedThinkingLevels, type Message, type SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { convertToLlm, DynamicBorder, ExtensionSelectorComponent, getAgentDir, getSelectListTheme, getSettingsListTheme, keyHint, rawKeyHint, serializeConversation, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Container, fuzzyFilter, Input, ScrollView, SelectList, SettingsList, Spacer, Text, type Component, type SettingItem } from "@earendil-works/pi-tui";
+import { calculateCost, getCurrentSystemMessage, getSupportedThinkingLevels, type Message, type SimpleStreamOptions } from "@earendil-works/pi-ai";
+import { convertToLlm, DynamicBorder, ExtensionSelectorComponent, getAgentDir, getSelectListTheme, getSettingsListTheme, keyHint, rawKeyHint, serializeConversation, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { Container, fuzzyFilter, Input, ProcessTerminal, ScrollView, SelectList, SettingsList, Spacer, Text, TuiMainScreen, type Component, type SettingItem } from "@earendil-works/pi-tui";
 
 export const MIN_AGENT_TURNS = 10;
 export const DEADLINE_MS = 20_000;
+/** Pinote stops waiting 25 s after Done, including the time a question was open. */
+const DONE_DEADLINE_MS = 24_000;
+const QUESTION_MS = 10_000;
+/** Not Pi's cache lifetime: it assumes 5 minutes, but Claude subscription caches last an hour. */
+const CACHE_LIFETIME_MS = 3_600_000;
 const TARGET_WORDS = 25;
 export const MAX_WORDS = 30;
 export const RETRY_WORDS = [20, 15]; // Each shortening retry asks for fewer words.
@@ -42,21 +47,32 @@ const formatCost = (cost: unknown) => typeof cost === "number" ? `$${cost.toFixe
 class Failure extends Error {
 	constructor(readonly category: string, readonly detail?: string) { super(category); }
 }
+/** No lesson on purpose; the reason is shown and logged. */
+class Skipped extends Error {}
+const OFF = "off for this session";
 const detail = (error: unknown) => String(error instanceof Error ? error.message : error).slice(0, 200);
 
 const modelKey = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
 const CURRENT = "Current";
 const AUTO = "Auto";
-const DEFAULTS = { model: AUTO, thinking: AUTO };
-type LessonSettings = typeof DEFAULTS;
+const ASK = "Ask", SKIP = "Skip", USE_CHEAPER = "Use cheaper model";
+/** `cheaper` is a JSON list of model keys; empty until the user changes it. */
+const DEFAULTS = { model: AUTO, thinking: AUTO, expired: ASK, cheaper: "", cheaperDefault: AUTO };
+type Settings = typeof DEFAULTS;
+type LessonSettings = Pick<Settings, "model" | "thinking">;
+const SETTING_KEYS: Record<keyof Settings, string> = {
+	model: "lesson_model", thinking: "lesson_thinking", expired: "expired_cache", cheaper: "cheaper_models", cheaperDefault: "default_cheaper_model",
+};
 
 /** Auto follows the chat, except on Codex: its chats often miss their own cache, and Sol costs less uncached. */
-function resolveAuto(settings: LessonSettings, chat: ExtensionContext["model"]): LessonSettings {
-	if (settings.model !== AUTO) return settings;
+function resolveAuto({ model, thinking }: LessonSettings, chat: ExtensionContext["model"]): LessonSettings {
+	if (model !== AUTO) return { model, thinking };
 	return chat?.provider === "openai-codex" ? { model: "openai-codex/gpt-6.2-sol", thinking: "medium" } : { model: CURRENT, thinking: CURRENT };
 }
 type Cache = { read: number; tokens: number; miss: boolean };
-type Generation = { settings?: LessonSettings; attempts: Attempt[]; cache?: Cache };
+/** What was decided about a chat whose cache had expired; `answer` is a model key, "skip" or "none". */
+type Expired = { idleMinutes: number; setting: string; answer?: string };
+type Generation = { settings?: LessonSettings; attempts: Attempt[]; cache?: Cache; expired?: Expired };
 
 /** One line per lesson that should reuse its chat's cache. Monthly files; a failed write never stops a lesson. */
 function logCache(data: Record<string, unknown>) {
@@ -88,6 +104,68 @@ function lessonModel(ctx: ExtensionContext, key: string, chat: ExtensionContext[
 		model = ctx.modelRegistry.find(key.slice(0, slash), key.slice(slash + 1));
 	}
 	if (model && ctx.modelRegistry.hasConfiguredAuth(model)) return { writer: model, levels: levels(model, key === CURRENT) };
+}
+
+const isClaude = (provider?: string) => provider === "claude-bridge" || provider === "anthropic";
+
+function cheaperKeys(ctx: ExtensionContext, settings: Settings): string[] {
+	if (settings.cheaper) return JSON.parse(settings.cheaper);
+	const sonnet = ["claude-bridge/claude-sonnet-5-6", "anthropic/claude-sonnet-5-6"];
+	return [sonnet.find((key) => lessonModel(ctx, key, undefined)) ?? sonnet[0], "openai-codex/gpt-6.2-sol"];
+}
+
+/** The usable cheaper models, and the one to prefer for this chat. */
+function cheaperModels(ctx: ExtensionContext, settings: Settings, chat: ExtensionContext["model"]) {
+	const offered = cheaperKeys(ctx, settings).flatMap((key) => {
+		const found = lessonModel(ctx, key, undefined);
+		const thinking = found?.levels.find((level) => level === "medium") ?? found?.levels[0];
+		return found && thinking ? [{ key, ...found, thinking }] : [];
+	});
+	const preferred = offered.find(({ key, writer }) => settings.cheaperDefault === AUTO
+		? writer.provider === chat?.provider || isClaude(writer.provider) && isClaude(chat?.provider) : key === settings.cheaperDefault);
+	return { offered: preferred ? [preferred, ...offered.filter((model) => model !== preferred)] : offered, preferred };
+}
+
+/** Pi's price for reading the context once without a cache. Claude bills it as a cache write, for an hour through Claude Bridge. */
+function estimate(model: NonNullable<ExtensionContext["model"]>, tokens: number | null | undefined) {
+	if (!tokens || !model.cost) return "";
+	const claude = isClaude(model.provider);
+	const { total } = calculateCost(model, {
+		input: claude ? 0 : tokens, output: 0, cacheRead: 0, cacheWrite: claude ? tokens : 0, cacheWrite1h: model.provider === "claude-bridge" ? tokens : 0,
+		totalTokens: tokens, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	});
+	return total ? ` · about $${total.toFixed(2)}` : "";
+}
+
+function formatIdle(ms: number) {
+	const minutes = Math.floor(ms / 60_000);
+	return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
+/** Pi closes its screen before it announces a quit, so the same dialog runs in the plain terminal. */
+function askInTerminal(title: string, options: string[], signal: AbortSignal): Promise<string | undefined> {
+	return new Promise((resolve) => {
+		const ui = new TuiMainScreen(new ProcessTerminal());
+		let finished = false;
+		const finish = (answer?: string) => {
+			if (finished) return;
+			finished = true;
+			signal.removeEventListener("abort", cancel);
+			process.stdin.off("end", cancel);
+			dialog.dispose();
+			ui.removeChild(dialog);
+			ui.requestRender();
+			setTimeout(() => { ui.stop(); resolve(answer); }, 50); // Lets the render above erase the dialog.
+		};
+		const cancel = () => finish();
+		const dialog = new ExtensionSelectorComponent(title, options, finish, cancel, { tui: ui, timeout: QUESTION_MS });
+		signal.addEventListener("abort", cancel, { once: true });
+		process.stdin.once("end", cancel);
+		ui.addChild(dialog);
+		ui.setFocus(dialog);
+		ui.start();
+		if (signal.aborted) cancel();
+	});
 }
 
 type Completion = { taskId: number; signal: AbortSignal; waitUntil: (work: Promise<unknown>) => void };
@@ -129,22 +207,25 @@ async function database() {
 
 type Database = Awaited<ReturnType<typeof database>>;
 
-function readSettings(db: Database): LessonSettings {
-	const rows = db.prepare("SELECT key, value FROM settings WHERE key IN ('lesson_model', 'lesson_thinking')").all();
-	if (!rows.length) return DEFAULTS;
-	const values = new Map(rows.map((row) => [row.key, row.value]));
-	return { model: String(values.get("lesson_model") ?? ""), thinking: String(values.get("lesson_thinking") ?? "") };
+function readSettings(db: Database): Settings {
+	const values = new Map(db.prepare("SELECT key, value FROM settings").all().map((row) => [row.key, String(row.value)]));
+	const settings = { ...DEFAULTS };
+	// A lesson model and its thinking level belong together: never complete half a pair.
+	if (values.has(SETTING_KEYS.model) || values.has(SETTING_KEYS.thinking)) settings.model = settings.thinking = "";
+	for (const key of Object.keys(SETTING_KEYS) as (keyof Settings)[]) settings[key] = values.get(SETTING_KEYS[key]) ?? settings[key];
+	return settings;
 }
 
 // Another Pi session may have changed the provider while this menu was open.
-function saveSettings(db: Database, previous: LessonSettings, next: LessonSettings) {
+function saveSettings(db: Database, previous: Settings, next: Settings) {
 	db.exec("BEGIN IMMEDIATE");
 	try {
 		const current = readSettings(db);
-		const stale = current.model !== previous.model || current.thinking !== previous.thinking;
+		const changed = (from: Settings, to: Settings) => (Object.keys(SETTING_KEYS) as (keyof Settings)[]).filter((key) => from[key] !== to[key]);
+		const stale = changed(previous, current).length > 0;
 		if (!stale) {
-			db.prepare(`INSERT INTO settings (key, value) VALUES ('lesson_model', ?), ('lesson_thinking', ?)
-				ON CONFLICT (key) DO UPDATE SET value = excluded.value`).run(next.model, next.thinking);
+			const save = db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value");
+			for (const key of changed(current, next)) save.run(SETTING_KEYS[key], next[key]);
 		}
 		db.exec("COMMIT");
 		return { stale, settings: stale ? current : next };
@@ -167,15 +248,37 @@ type RunOptions = { forceSystemPrompt?: string; hiddenTools?: string[] };
 /** The last chat request after other extensions' context hooks, and how many session messages it covered. */
 type SentRequest = { messages: Parameters<typeof convertToLlm>[0]; recorded: number };
 
+type Diagnostics = { outcome?: string; reason?: string; expired?: Expired };
+const diagnostics = (entry: SessionEntry) => entry.type === "custom" && entry.customType === "pi-afterword" ? entry.data as Diagnostics | undefined : undefined;
+
+/** When the chat's prompt cache was last used, and the last lesson skipped since. Mirrors predictMiss in pi-cache-guard. */
+function lastUse(branch: SessionEntry[]): { used?: number; skipped?: Diagnostics } {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		// A failed request may never have reached the cache.
+		if (entry.type !== "message" || entry.message.role !== "assistant" || entry.message.stopReason === "error" || entry.message.stopReason === "aborted") continue;
+		const { message } = entry;
+		// Pi can record a refresh before the response that was still streaming.
+		const used = branch.reduce((latest, other) => other.type === "usage" && other.kind === "cache_warm" && other.provider === message.provider &&
+			(other.model === message.model || other.model === message.responseModel) ? Math.max(latest, Date.parse(other.timestamp) || 0) : latest, message.timestamp);
+		return { used, skipped: branch.slice(index + 1).map(diagnostics).findLast((data) => data?.outcome === "skipped") };
+	}
+	return {};
+}
+
+/** `/pi-afterword skip` is part of the session, so it survives reloading and resuming. */
+const isOff = (ctx: ExtensionContext) => ctx.sessionManager.getEntries().map(diagnostics).findLast((data) => data?.outcome === "off" || data?.outcome === "on")?.outcome === "off";
+
 /** No full transcript is persisted; state-only Pinote entries do not affect the key. */
 function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, { forceSystemPrompt: forcedPrompt, hiddenTools = [] }: RunOptions = {}, request?: SentRequest) {
 	// Raw active-branch history survives compaction and extension reloads.
 	// Turns from before this Pi process do not count: resuming a chat is not new work.
 	// Each saved note restarts the count: a few more turns rarely hold another lesson.
 	let turns = 0;
-	for (const entry of ctx.sessionManager.getBranch()) {
+	const branch = ctx.sessionManager.getBranch();
+	for (const entry of branch) {
 		if (entry.type === "message" && entry.message.role === "assistant" && Date.parse(entry.timestamp) >= performance.timeOrigin) turns++;
-		else if (entry.type === "custom" && entry.customType === "pi-afterword" && (entry.data as { outcome?: string } | undefined)?.outcome === "saved") turns = 0;
+		else if (diagnostics(entry)?.outcome === "saved") turns = 0;
 	}
 	if (turns < MIN_AGENT_TURNS) return;
 	const messages = ctx.sessionManager.buildSessionProjection().messages;
@@ -205,13 +308,14 @@ function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, { forceSystemPrompt: 
 		history: settings.images?.blockImages ? withoutImages(history) : history, hash, sessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd,
 		showProgress: settings.terminal?.showTerminalProgress ?? !!process.env.KITTY_WINDOW_ID,
 		model: ctx.model, thinking: pi.getThinkingLevel(), thinkingBudgets: settings.thinkingBudgets, busy: !ctx.isIdle(),
+		...lastUse(branch),
 	};
 }
 
-async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeof snapshot>>, reason: Reason, taskId: number | undefined, signal: AbortSignal, deadline: number, generation: Generation, onGenerating: (settings: LessonSettings) => void): Promise<string | undefined> {
+async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeof snapshot>>, reason: Reason, taskId: number | undefined, signal: AbortSignal, deadline: () => number, generation: Generation, ask: (title: string, options: string[]) => Promise<string | undefined>, onGenerating: (settings: LessonSettings) => void): Promise<string | undefined> {
 	const check = () => {
 		signal.throwIfAborted();
-		if (performance.now() >= deadline) throw new Failure("timed out");
+		if (performance.now() >= deadline()) throw new Failure("timed out");
 	};
 	const storage = async <T>(work: () => T | Promise<T>): Promise<T> => {
 		try { return await work(); }
@@ -220,6 +324,10 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	check();
 	const { history, hash, sessionId, cwd, busy } = state;
 	const { attempts } = generation;
+	if (isOff(ctx)) {
+		if (state.skipped?.reason === OFF) return; // Said once per response.
+		throw new Skipped(OFF);
+	}
 	const saved = await storage(async () => {
 		const db = await database();
 		try { return db.prepare("SELECT id FROM afterwords WHERE session_id = ? AND context_hash = ?").get(sessionId, hash) ? undefined : readSettings(db); }
@@ -228,12 +336,47 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	if (!saved) return;
 	const settings = resolveAuto(saved, state.model);
 	// Resolve Current from the trigger snapshot, not a later chat or a shortening retry.
-	const followChat = settings.model === CURRENT;
-	const selected = lessonModel(ctx, settings.model, state.model);
+	let followChat = settings.model === CURRENT;
+	let selected = lessonModel(ctx, settings.model, state.model);
 	const requested = followChat ? state.thinking : settings.thinking;
 	generation.settings = { model: selected ? modelKey(selected.writer) : settings.model, thinking: requested };
-	const thinking = selected?.levels.find((level) => level === requested);
+	let thinking = selected?.levels.find((level) => level === requested);
 	if (!selected || !thinking) throw new Failure("lesson model or thinking unavailable");
+	const { offered, preferred } = cheaperModels(ctx, saved, state.model);
+	// A skip holds until the next response, even if the cache is warmed or the chat model switched, unless the setting changed or a cheaper model is usable now.
+	if (state.skipped?.expired?.setting === saved.expired && !(saved.expired === USE_CHEAPER && preferred)) return;
+	if (state.model && modelKey(selected.writer) === modelKey(state.model)) {
+		const idle = Date.now() - (state.used ?? Date.now());
+		const own = { key: modelKey(state.model), ...selected, thinking };
+		let choice: typeof own | undefined = own;
+		if (idle > CACHE_LIFETIME_MS) {
+			if (busy || !ctx.isIdle()) throw new Failure("agent busy");
+			const expired: Expired = generation.expired = { idleMinutes: Math.floor(idle / 60_000), setting: saved.expired };
+			if (saved.expired === SKIP) throw new Skipped("cache expired");
+			if (saved.expired === USE_CHEAPER) {
+				choice = preferred;
+				if (!choice) throw new Skipped("cheaper model unavailable");
+			} else {
+				// The chat's own model is listed once, with the lesson's configured thinking.
+				const writers = offered.map((model) => model.key === own.key ? own : model);
+				if (!writers.includes(own)) writers.push(own);
+				const tokens = ctx.getContextUsage()?.tokens;
+				const facts = [own.key, ...(tokens ? [`${Math.round(tokens / 1000)}k tokens of context`] : []), `idle for ${formatIdle(idle)}`];
+				const options = ["Skip lesson", ...writers.map((option) => `Send chat to ${option.key} (${option.thinking})${estimate(option.writer, tokens)}`)];
+				const answer = await ask(`Afterword: the prompt cache has expired. Write a lesson anyway?\n${facts.join(" · ")}\nEsc or no answer skips the lesson`, options);
+				check();
+				choice = answer === undefined ? undefined : writers[options.indexOf(answer) - 1];
+				expired.answer = choice?.key ?? (answer === undefined ? "none" : "skip");
+				if (!choice) throw new Skipped("cache expired");
+			}
+		}
+		if (choice !== own) {
+			followChat = false;
+			selected = choice;
+			thinking = choice.thinking;
+			generation.settings = { model: choice.key, thinking };
+		}
+	}
 	// Anthropic can opt into server-side model substitution. Never change the chat's registry entry.
 	let { writer } = selected;
 	if (writer.compat && "allowedFallbackModels" in writer.compat) {
@@ -361,6 +504,41 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 				return settingPicker(theme, keybindings, "Lesson thinking", supported.length ? settings.model : "Choose an available model first.",
 					supported, current, close, () => close());
 			};
+			const apply = (next: Settings) => {
+				try {
+					const result = saveSettings(storage, settings, next);
+					settings = result.settings;
+					if (result.stale) ctx.ui.notify("Afterword settings changed in another session. Check the new values and try again.", "warning");
+				} catch {
+					ctx.ui.notify("Afterword settings could not be saved.", "error");
+				}
+				update();
+			};
+			const cheaperHelp = "Ask offers all of these. The chosen model's provider receives the full context.";
+			const pickCheaper: SettingItem["submenu"] = (_, close) => {
+				// Rows keep their item objects, so a toggle can update its label. Long model IDs push the value off the row.
+				const state = (key: string) => {
+					const on = cheaperKeys(ctx, settings).includes(key);
+					return { label: `${on ? "[x]" : "[ ]"} ${key}`, currentValue: on ? "offered" : "off" };
+				};
+				const keys = [...new Set([...models, ...cheaperKeys(ctx, settings)])].sort();
+				const items: SettingItem[] = keys.map((key) => ({ id: key, ...state(key), values: ["offered", "off"] }));
+				const picker = new SettingsList(items, 10, getSettingsListTheme(), (id, value) => {
+					// The order they were picked in is the order Ask lists them in.
+					const cheaper = [...cheaperKeys(ctx, settings).filter((key) => key !== id), ...(value === "offered" ? [id] : [])];
+					apply({ ...settings, cheaper: JSON.stringify(cheaper), cheaperDefault: cheaper.includes(settings.cheaperDefault) ? settings.cheaperDefault : AUTO });
+					for (const item of items) Object.assign(item, state(item.id));
+				}, () => close(), { enableSearch: true });
+				const first = keys.find((key) => cheaperKeys(ctx, settings).includes(key));
+				if (first) picker.selectItem(first);
+				const container = new Container();
+				container.addChild(new Text(theme.bold(theme.fg("accent", "Cheaper models")), 0, 0));
+				container.addChild(new Spacer(1));
+				container.addChild(new Text(theme.fg("muted", cheaperHelp), 0, 0));
+				container.addChild(new Spacer(1));
+				container.addChild(picker);
+				return Object.assign(container, { handleInput: (data: string) => picker.handleInput(data) });
+			};
 			const list = new SettingsList([
 				{
 					id: "model", label: "Model", currentValue: settings.model,
@@ -377,12 +555,24 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 				},
 				thinkingItem,
 				{
-					id: "reset", label: "Reset to defaults", currentValue: "", values: [""],
-					description: "Auto: Sol medium for Codex chats, otherwise the chat's model and thinking.",
+					id: "expired", label: "Expired cache", currentValue: settings.expired, values: [ASK, SKIP, USE_CHEAPER],
+					description: `What to do when the chat's own model would write the lesson after 1 hour idle, at full input price. Ask skips after ${QUESTION_MS / 1000} seconds without an answer, or if the terminal closes.`,
 				},
-			], 3, getSettingsListTheme(), (id, value) => {
-				let next: LessonSettings;
-				if (id === "model" && isMode(value)) next = { model: value, thinking: value };
+				{ id: "cheaper", label: "Cheaper models", currentValue: "", description: cheaperHelp, submenu: pickCheaper },
+				{
+					id: "cheaperDefault", label: "Default cheaper model", currentValue: settings.cheaperDefault,
+					description: "Used by Use cheaper model and listed first by Ask. Auto picks the one from the chat's provider: Sonnet for Claude chats, Sol for Codex chats.",
+					submenu: (_, close) => settingPicker(theme, keybindings, "Default cheaper model",
+						"Used by Use cheaper model and listed first by Ask. Auto picks the one from the chat's provider.",
+						[AUTO, ...cheaperKeys(ctx, settings)], settings.cheaperDefault, close, () => close()),
+				},
+				{
+					id: "reset", label: "Reset to defaults", currentValue: "", values: [""],
+					description: "Auto: Sol medium for Codex chats, otherwise the chat's model and thinking. Expired cache: Ask, with Sonnet and Sol.",
+				},
+			], 6, getSettingsListTheme(), (id, value) => {
+				let next: Settings;
+				if (id === "model" && isMode(value)) next = { ...settings, model: value, thinking: value };
 				else if (id === "model") {
 					const supported = choices(value);
 					const thinking = supported.find((level) => level === settings.thinking) ??
@@ -392,17 +582,10 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 						ctx.ui.notify("Lesson model unavailable.", "error");
 						return;
 					}
-					next = { model: value, thinking };
-				} else if (id === "thinking") next = { ...settings, thinking: value };
-				else next = DEFAULTS;
-				try {
-					const result = saveSettings(storage, settings, next);
-					settings = result.settings;
-					if (result.stale) ctx.ui.notify("Afterword settings changed in another session. Check the new values and try again.", "warning");
-				} catch {
-					ctx.ui.notify("Afterword settings could not be saved.", "error");
-				}
-				update();
+					next = { ...settings, model: value, thinking };
+				} else if (id === "reset") next = DEFAULTS;
+				else next = { ...settings, [id]: value };
+				apply(next);
 			}, () => done());
 			const update = () => {
 				const mode = isMode(settings.model);
@@ -418,6 +601,9 @@ async function showSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 				thinkingItem.submenu = mode ? undefined : pickThinking;
 				list.updateValue("model", mode && model ? `${settings.model} (${model})` : settings.model);
 				list.updateValue("thinking", mode ? `${settings.model} (${thinking})` : thinking);
+				list.updateValue("expired", settings.expired);
+				list.updateValue("cheaper", cheaperKeys(ctx, settings).join(", ") || "none");
+				list.updateValue("cheaperDefault", settings.cheaperDefault === AUTO ? `${AUTO} (${cheaperModels(ctx, settings, ctx.model).preferred?.key ?? "none"})` : settings.cheaperDefault);
 				tui.requestRender();
 			};
 			const container = new Container();
@@ -447,13 +633,20 @@ const awaitSignal = () => { setTimeout(() => {}, 1000); };
 export default function (pi: ExtensionAPI): void {
 	if (process.env.PI_DELEGATE_CHILD === "1" || process.env.PI_REVIEW_WRAPPER_ACTIVE === "1") return;
 	pi.registerCommand("pi-afterword", {
-		description: "Browse saved afterwords; `settings` sets the lesson model and thinking level",
+		description: "Browse saved afterwords; `settings` sets the lesson model and expired-cache behavior; `skip` turns the lesson off or on for this session",
 		handler: async (args, ctx) => {
 			if (ctx.mode !== "tui") {
 				ctx.ui.notify("/pi-afterword requires interactive mode.", "error");
 				return;
 			}
 			if (args.trim() === "settings") return showSettings(pi, ctx);
+			if (args.trim() === "skip") {
+				const off = !isOff(ctx);
+				pi.appendEntry("pi-afterword", { outcome: off ? "off" : "on" });
+				if (off) for (const controller of generating) controller.abort();
+				ctx.ui.notify(off ? "Afterword off for this session. Run /pi-afterword skip again to turn it back on." : "Afterword on for this session.", "info");
+				return;
+			}
 			let notes;
 			let reviewed = 0; // Notes up to this ID have been reviewed; 0 means none.
 			try {
@@ -628,6 +821,7 @@ export default function (pi: ExtensionAPI): void {
 	pi.on("session_compact", () => { request = undefined; }); // Its messages were summarized.
 	// A real turn that starts during generation takes precedence over the afterword request.
 	const generating = new Set<AbortController>();
+	let question: AbortController | undefined;
 	pi.on("session_tree", () => { // The run and any unfinished lesson belonged to the branch just left.
 		runOptions = request = undefined;
 		for (const controller of generating) controller.abort();
@@ -652,7 +846,8 @@ export default function (pi: ExtensionAPI): void {
 
 	// Async converts snapshot/setup exceptions into registered work, not bus errors.
 	const leaveAfterword = async (ctx: ExtensionContext, reason: Reason, taskId?: number, source?: AbortSignal): Promise<void> => {
-		const deadline = performance.now() + DEADLINE_MS;
+		const started = performance.now();
+		let deadline = started + DEADLINE_MS;
 		const state = snapshot(pi, ctx, runOptions, request);
 		if (!state) return Promise.resolve();
 		// Done followed by quit or /new shares in-flight work, even if Done added messages meanwhile.
@@ -667,35 +862,62 @@ export default function (pi: ExtensionAPI): void {
 		if (source?.aborted) onSourceAbort();
 		let timer: ReturnType<typeof setTimeout>;
 		let timedOut = false;
+		const startTimer = () => { timer = setTimeout(() => { timedOut = true; controller.abort(); }, Math.max(0, deadline - performance.now())); };
 		let onAbort: () => void;
 		const interrupted = new Promise<never>((_resolve, reject) => {
 			onAbort = () => reject(new Error("Afterword interrupted"));
 			signal.addEventListener("abort", onAbort, { once: true });
 			if (signal.aborted) onAbort();
-			timer = setTimeout(() => { timedOut = true; controller.abort(); }, Math.max(0, deadline - performance.now()));
+			startTimer();
 		});
 		const quitting = () => shuttingDown === "quit" || source?.reason === "quit";
 		const notify = (message: string) => {
 			if (quitting() && !process.stdin.isRaw) console.log(message);
 			else ctx.ui.notify(message, "info");
 		};
+		const show = (message: string) => {
+			if (shuttingDown === "new" || source?.reason === "new") {
+				const file = ctx.sessionManager.getSessionFile();
+				const notices = newSessionNotices.get(file) ?? [];
+				notices.push(message);
+				newSessionNotices.set(file, notices);
+			} else if (quitting() && process.stdin.isRaw) {
+				// Signal shutdown runs before Pi restores the fullscreen terminal.
+				process.once("exit", () => {
+					try { writeSync(1, `${message}\n`); } catch { /* Terminal disconnected. */ }
+				});
+			} else notify(message);
+		};
+		const ask = async (title: string, options: string[]) => {
+			if (quitting() && process.stdin.isRaw) return; // After a signal the terminal may be gone.
+			clearTimeout(timer); // Time to answer is not time to write, except that Pinote keeps counting.
+			question = new AbortController();
+			const closed = AbortSignal.any([signal, question.signal]);
+			try {
+				return await (quitting() ? askInTerminal(title, options, closed) : ctx.ui.select(title, options, { signal: closed, timeout: QUESTION_MS }));
+			} finally {
+				question = undefined;
+				deadline = Math.min(performance.now() + DEADLINE_MS, reason === "done" ? started + DONE_DEADLINE_MS : Infinity);
+				if (!signal.aborted) startTimer();
+			}
+		};
 		const generation: Generation = { attempts: [] };
 		const { attempts } = generation;
 		// Session-file diagnostics only: custom entries never reach the model or the conversation hash.
 		let logged = false;
-		const log = (outcome: string, failure?: Failure) => {
+		const log = (outcome: string, failure?: Failure, skipped?: string) => {
 			if (logged) return; // A failed notice must not relabel a saved note.
 			logged = true;
 			try {
 				pi.appendEntry("pi-afterword", {
 					outcome, trigger: reason, taskId, model: state.model && modelKey(state.model), writer: generation.settings?.model, thinkingLevel: generation.settings?.thinking,
-					ms: Math.round(performance.now() - deadline + DEADLINE_MS), failure: failure?.category, detail: failure?.detail,
+					ms: Math.round(performance.now() - started), reason: skipped, expired: generation.expired, failure: failure?.category, detail: failure?.detail,
 					// An interrupted request is still pending: report its elapsed time so far.
 					attempts: attempts.map(({ started, ms, ...rest }) => ({ ms: ms ?? Math.round(performance.now() - started), ...rest })),
 				});
 			} catch { /* The session may already be closed or replaced. */ }
 		};
-		const work = Promise.race([record(ctx, state, reason, taskId, signal, deadline, generation, (settings) => {
+		const work = Promise.race([record(ctx, state, reason, taskId, signal, () => deadline, generation, ask, (settings) => {
 			if (state.showProgress && process.stdout.isTTY && (!progress || progress === "agent")) {
 				const busy = () => process.stdout.write("\x1b]9;4;3\x1b\\");
 				busy();
@@ -708,21 +930,16 @@ export default function (pi: ExtensionAPI): void {
 				if (attempts.length) log(note ? "saved" : "duplicate");
 				if (!note) return;
 				const { cache } = generation;
-				const missed = cache?.miss ? `\nCache miss: only ${cache.read.toLocaleString("en")} of ${cache.tokens.toLocaleString("en")} tokens were cached.` : "";
-				const message = `Afterword saved (cost ${formatCost(totalCost(attempts))}):\n${note}${missed}`;
-				if (shuttingDown === "new" || source?.reason === "new") {
-					const file = ctx.sessionManager.getSessionFile();
-					const notices = newSessionNotices.get(file) ?? [];
-					notices.push(message);
-					newSessionNotices.set(file, notices);
-				} else if (quitting() && process.stdin.isRaw) {
-					// Signal shutdown runs before Pi restores the fullscreen terminal.
-					process.once("exit", () => {
-						try { writeSync(1, `${message}\n`); } catch { /* Terminal disconnected. */ }
-					});
-				} else notify(message);
+				// Once the cache had expired, the miss was expected and accepted.
+				const missed = cache?.miss && !generation.expired ? `\nCache miss: only ${cache.read.toLocaleString("en")} of ${cache.tokens.toLocaleString("en")} tokens were cached.` : "";
+				show(`Afterword saved (cost ${formatCost(totalCost(attempts))}):\n${note}${missed}`);
 			})
 			.catch((error) => {
+				if (error instanceof Skipped && !signal.aborted) {
+					log("skipped", undefined, error.message);
+					if (!(quitting() && process.stdin.isRaw)) show(`Afterword skipped: ${error.message}`);
+					return;
+				}
 				const failure = timedOut ? new Failure("timed out") : signal.aborted ? new Failure("interrupted")
 					: error instanceof Failure ? error : new Failure("unexpected error", detail(error));
 				log("failed", failure);
@@ -799,6 +1016,7 @@ export default function (pi: ExtensionAPI): void {
 					if (typeof written === "function") process.nextTick(written);
 					return true;
 				};
+				question?.abort(); // Done's question has lost its screen; quitting skips like no answer.
 				try { await leaveAfterword(ctx, event.reason); }
 				finally {
 					if (signaled) {

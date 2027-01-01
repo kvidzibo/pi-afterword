@@ -13,7 +13,8 @@ Requires **Pi 1.5.0+** and **Node 22.19+**. Use Pi 1.6.0+ for built-in GPT-6.2
 Sol support. Pinote is optional; its Done trigger requires pi-note 0.35.0+.
 
 **Eligible sessions send their full context to the lesson model's provider**,
-which by default is the chat's own. A fixed lesson model can be on another provider.
+which by default is the chat's own. A fixed lesson model, or a cheaper model used when
+the [prompt cache has expired](#expired-cache), can be on another provider.
 Browsing saved lessons does not require credentials.
 
 Before the first npm release, install from GitHub after the package PR is merged:
@@ -64,7 +65,12 @@ is enabled. Set it to `false` to disable tab progress even in Kitty.
 After SQLite commits a new note, Pi prints `Afterword saved (cost $…):` followed
 by the exact note. On `/new`, the confirmation appears in the new session; on quit
 it prints to the terminal.
-Skipped or already-saved conversations produce neither message.
+A lesson skipped for an expired cache or with `/pi-afterword skip` says
+`Afterword skipped:` and why in the same place, once per response. Other skipped and
+already-saved conversations show nothing.
+
+`/pi-afterword skip` turns the lesson off for the current session, also after reloading
+or resuming it, and stops one being written. Run it again to turn the lesson back on.
 
 The request carries the whole session context, including thinking and images
 (unless Pi blocks images). It repeats the last chat request as other extensions'
@@ -78,7 +84,8 @@ system messages are sent.
 
 A note over 30 words is never cut: the same conversation continues with the note and
 a request to shorten it to at most 20 words, then 15 if it is still over 30. All
-requests share one 20-second deadline. Empty, incomplete or still-oversized responses
+requests share one 20-second deadline, which starts after the expired-cache question if there is
+one. On Pinote Done, which waits at most 25 seconds, the question and the requests together get 24. Empty, incomplete or still-oversized responses
 are rejected.
 Done followed by `/new` or quit records one note: another needs 10 more assistant
 turns. A failed attempt does not count, so the next trigger tries again while Pi
@@ -108,7 +115,9 @@ your chat model or thinking level.
   selects medium or the first supported level.
 - **Thinking:** Choose a level supported by the fixed model. Non-reasoning
   models use `off`. In Auto and Current modes this row is set automatically.
-- **Reset to defaults:** Restore Auto.
+- **Expired cache**, **Cheaper models** and **Default cheaper model:** See
+  [Expired cache](#expired-cache).
+- **Reset to defaults:** Restore Auto, and Ask with the initial cheaper models.
 
 Pi virtual models and known OpenRouter routing aliases are excluded in every
 mode. If the model, credentials or level are unavailable, Afterword skips
@@ -120,7 +129,32 @@ has cached the same context.
 When a lesson uses the chat's own model and thinking level but less than half of its first request
 was cached, the save message ends with `Cache miss: only 2,000 of 100,002 tokens
 were cached.` The lesson has been paid for by then; choose a fixed model if this keeps
-happening. See [Diagnostics](#diagnostics) for the log.
+happening. The line is left out when the cache was known to have expired. See [Diagnostics](#diagnostics) for the log.
+
+### Expired cache
+
+A lesson resends the whole chat, at the full input price once the prompt cache has
+expired. Afterword assumes that when the chat's own model would write the lesson
+and the last completed response is over 1 hour old. Pi's cache warming counts as use. The hour is fixed: Pi's
+own cache lifetime setting is often shorter than what providers keep. **Expired cache** sets what happens then:
+
+- **Ask (default):** Choose between skipping, each cheaper model and the chat's own model,
+  with Pi's price for reading the context once. Lesson output and shortening add to that.
+  Escape or 10 seconds without an answer skips. After Ctrl+D or `/quit` the question appears
+  in the terminal, below Pi's closed screen. Closing the terminal or SIGTERM skips.
+- **Skip:** Never write these lessons.
+- **Use cheaper model:** Use the default cheaper model without asking, also when the
+  terminal closes. If it is unavailable, the lesson is skipped.
+
+**Cheaper models** are the ones Ask offers, initially Claude Sonnet 5.6 (Claude Bridge, or Anthropic
+without it) and GPT-6.2 Sol. They use medium thinking, or the first level they support;
+the chat's own model is listed once, with the lesson's thinking level.
+**Default cheaper model** comes first in the question. Auto picks the first one from
+the chat's provider, counting Claude Bridge and Anthropic as one.
+
+Chats whose lesson another model writes, such as a fixed one, are never asked about. A skip
+holds until the chat's next response: Done followed by quit does not ask again. An answer
+covers one lesson; if that fails, the next trigger asks again.
 
 ### Reviewed marker
 
@@ -146,7 +180,8 @@ A failed save names its category, such as `note too long`, `timed out`,
 `model error` or `database error`. Each generation also appends a `pi-afterword`
 custom entry to the session file: outcome, trigger, task ID, session model, requested writer and thinking level, total duration,
 per-request duration, stop reason, word count and token usage with Pi's cost
-estimate (including cache reads and writes), plus the failure category and up
+estimate (including cache reads and writes), the reason for a skip, the idle time, setting and answer
+for an expired cache, plus the failure category and up
 to 200 characters of the database error or of a provider error on the first
 request. Shortening requests carry the note, so their provider errors are logged by
 category only. Entries never contain note text and are not sent to the model.
