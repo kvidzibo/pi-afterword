@@ -147,7 +147,8 @@ own cache lifetime setting is often shorter than what providers keep. **Expired 
   terminal closes. If it is unavailable, the lesson is skipped.
 
 **Cheaper models** are the ones Ask offers, initially Claude Sonnet 5.6 (Claude Bridge, or Anthropic
-without it) and GPT-6.2 Sol. They use medium thinking, or the first level they support.
+without it) and GPT-6.2 Sol. They use medium thinking, or the first level they support;
+the chat's own model is listed once, with the lesson's thinking level.
 **Default cheaper model** comes first in the question. Auto picks the first one from
 the chat's provider, counting Claude Bridge and Anthropic as one.
 

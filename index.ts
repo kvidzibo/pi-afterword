@@ -342,10 +342,10 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	generation.settings = { model: selected ? modelKey(selected.writer) : settings.model, thinking: requested };
 	let thinking = selected?.levels.find((level) => level === requested);
 	if (!selected || !thinking) throw new Failure("lesson model or thinking unavailable");
+	const { offered, preferred } = cheaperModels(ctx, saved, state.model);
+	// A skip holds until the next response, even if the cache is warmed or the chat model switched, unless the setting changed or a cheaper model is usable now.
+	if (state.skipped?.expired?.setting === saved.expired && !(saved.expired === USE_CHEAPER && preferred)) return;
 	if (state.model && modelKey(selected.writer) === modelKey(state.model)) {
-		const { offered, preferred } = cheaperModels(ctx, saved, state.model);
-		// A skip holds until the next response, even if the cache is warmed, unless the setting changed or a cheaper model is usable now.
-		if (state.skipped?.expired?.setting === saved.expired && !(saved.expired === USE_CHEAPER && preferred)) return;
 		const idle = Date.now() - (state.used ?? Date.now());
 		const own = { key: modelKey(state.model), ...selected, thinking };
 		let choice: typeof own | undefined = own;
@@ -357,7 +357,9 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 				choice = preferred;
 				if (!choice) throw new Skipped("cheaper model unavailable");
 			} else {
-				const writers = offered.some(({ key }) => key === own.key) ? offered : [...offered, own];
+				// The chat's own model is listed once, with the lesson's configured thinking.
+				const writers = offered.map((model) => model.key === own.key ? own : model);
+				if (!writers.includes(own)) writers.push(own);
 				const tokens = ctx.getContextUsage()?.tokens;
 				const facts = [own.key, ...(tokens ? [`${Math.round(tokens / 1000)}k tokens of context`] : []), `idle for ${formatIdle(idle)}`];
 				const options = ["Skip lesson", ...writers.map((option) => `Send chat to ${option.key} (${option.thinking})${estimate(option.writer, tokens)}`)];

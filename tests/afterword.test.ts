@@ -1333,7 +1333,7 @@ test("a lesson from an expired cache asks, skips or uses a cheaper model", async
 		shown.length = 0;
 		const take = () => shown.splice(0).filter((message) => !message.startsWith("Generating"));
 		return {
-			writers, questions, respond, store, take, warm: (on: boolean) => { warmed = on; }, command: () => command.handler("skip", ctx), setReply: (next: typeof reply) => { const before = reply; reply = next; return before; },
+			writers, questions, respond, store, take, setModel: (next: any) => { ctx.model = next; }, warm: (on: boolean) => { warmed = on; }, command: () => command.handler("skip", ctx), setReply: (next: typeof reply) => { const before = reply; reply = next; return before; },
 			log: () => session.getEntries().at(-1).data,
 			done: async () => {
 				let work!: Promise<unknown>;
@@ -1373,6 +1373,9 @@ test("a lesson from an expired cache asks, skips or uses a cheaper model", async
 	run.warm(true);
 	assert.deepEqual(await run.leave("quit"), [], "Warming the cache does not undo a skip");
 	run.warm(false);
+	run.setModel({ ...codex, id: "gpt-6.3-astra" });
+	assert.deepEqual([await run.leave("quit"), run.writers], [[], []], "Switching the chat model does not undo a skip");
+	run.setModel(opus);
 	assert.deepEqual(run.writers, []);
 	run.respond(Date.now() - 2 * 3_600_000);
 	assert.deepEqual(await run.done(), [skipped], "A new response allows another question");
@@ -1446,6 +1449,9 @@ test("a lesson from an expired cache asks, skips or uses a cheaper model", async
 	assert.deepEqual([await run.done(), await run.done()], [["Afterword skipped: cheaper model unavailable"], []]);
 	available.push(sonnet);
 	assert.match((await run.leave("quit"))[0], /^Afterword saved/, "A cheaper model that became available is used");
+	run = await chat({ model: sonnet, answer: async (options) => options[1] });
+	await run.done();
+	assert.deepEqual([run.questions[0].options.slice(1), run.writers], [[SONNET.replace("medium", "high"), SOL], ["claude-sonnet-5-6 high"]], "The chat's own model keeps its thinking level");
 	run = await chat({ model: codex, available: [sonnet, codex] });
 	await run.done();
 	assert.deepEqual(run.questions[0].options, ["Skip lesson", SOL, SONNET], "The chat's provider comes first, and its own model is listed once");
