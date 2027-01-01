@@ -1304,9 +1304,9 @@ test("a lesson from an expired cache asks, skips or uses a cheaper model", async
 		let complete!: Function, command: any;
 		const writers: string[] = [], questions: { title: string; options: string[] }[] = [];
 		let reply = async (): Promise<any> => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "A lesson." }], usage: { input: 116_000, cacheRead: 0, cacheWrite: 0, cost: { total: 0.1 } } });
-		const sessionManager = warmed ? new Proxy(session, { get: (target, key) => key === "getBranch"
+		const sessionManager = new Proxy(session, { get: (target, key) => key === "getBranch" && warmed
 			? () => [...target.getBranch(), { type: "usage", kind: "cache_warm", provider: model.provider, model: model.id, timestamp: new Date(Date.now() - 60_000).toISOString() }]
-			: typeof target[key] === "function" ? target[key].bind(target) : target[key] }) : session;
+			: typeof target[key] === "function" ? target[key].bind(target) : target[key] });
 		const ctx: any = {
 			mode: "tui", model, cwd: folder, sessionManager, isIdle: () => true, getContextUsage: () => ({ tokens: 116_000 }),
 			ui: {
@@ -1333,7 +1333,7 @@ test("a lesson from an expired cache asks, skips or uses a cheaper model", async
 		shown.length = 0;
 		const take = () => shown.splice(0).filter((message) => !message.startsWith("Generating"));
 		return {
-			writers, questions, respond, store, take, command: () => command.handler("skip", ctx), setReply: (next: typeof reply) => { const before = reply; reply = next; return before; },
+			writers, questions, respond, store, take, warm: (on: boolean) => { warmed = on; }, command: () => command.handler("skip", ctx), setReply: (next: typeof reply) => { const before = reply; reply = next; return before; },
 			log: () => session.getEntries().at(-1).data,
 			done: async () => {
 				let work!: Promise<unknown>;
@@ -1370,6 +1370,9 @@ test("a lesson from an expired cache asks, skips or uses a cheaper model", async
 	assert.deepEqual(run.questions, [{ title: "Afterword: the prompt cache has expired. Write a lesson anyway?\nclaude-bridge/claude-opus-5-6 · 116k tokens of context · idle for 3h 12m\nEsc or no answer skips the lesson", options: ["Skip lesson", SONNET, SOL, OPUS] }]);
 	assert.partialDeepStrictEqual(run.log(), { outcome: "skipped", reason: "cache expired", expired: { idleMinutes: 192, setting: "Ask", answer: "none" } });
 	assert.deepEqual(await run.leave("quit"), [], "Nothing new in the chat: no second question or message");
+	run.warm(true);
+	assert.deepEqual(await run.leave("quit"), [], "Warming the cache does not undo a skip");
+	run.warm(false);
 	assert.deepEqual(run.writers, []);
 	run.respond(Date.now() - 2 * 3_600_000);
 	assert.deepEqual(await run.done(), [skipped], "A new response allows another question");
@@ -1379,8 +1382,8 @@ test("a lesson from an expired cache asks, skips or uses a cheaper model", async
 	const reply = run.setReply(async () => { throw new Error("offline"); });
 	assert.match((await run.done())[0], /not saved \(model error\)/);
 	run.setReply(reply);
-	assert.deepEqual(await run.leave("quit"), ["Afterword saved (cost $0.1000):\nA lesson."], "A failed lesson keeps its answer");
-	assert.deepEqual([run.writers, run.questions.length], [["claude-sonnet-5-6 medium", "claude-sonnet-5-6 medium"], 1]);
+	assert.deepEqual(await run.leave("new"), []);
+	assert.deepEqual([run.writers, run.questions.length], [["claude-sonnet-5-6 medium", "claude-sonnet-5-6 medium"], 2], "An answer covers one lesson: after a failure, ask again");
 
 	run = await chat({ answer: async (options) => options.at(-1) });
 	assert.deepEqual(await run.leave("new"), [], "/new reports in the next session");
@@ -1438,6 +1441,11 @@ test("a lesson from an expired cache asks, skips or uses a cheaper model", async
 		else assert.equal(message, "Afterword skipped: cheaper model unavailable");
 		assert.deepEqual(run.writers, writer ? [writer] : []);
 	}
+	const available = [opus];
+	run = await chat({ settings: cheaper, available });
+	assert.deepEqual([await run.done(), await run.done()], [["Afterword skipped: cheaper model unavailable"], []]);
+	available.push(sonnet);
+	assert.match((await run.leave("quit"))[0], /^Afterword saved/, "A cheaper model that became available is used");
 	run = await chat({ model: codex, available: [sonnet, codex] });
 	await run.done();
 	assert.deepEqual(run.questions[0].options, ["Skip lesson", SOL, SONNET], "The chat's provider comes first, and its own model is listed once");
@@ -1451,4 +1459,11 @@ test("a lesson from an expired cache asks, skips or uses a cheaper model", async
 	assert.deepEqual(run.take(), ["Afterword on for this session."]);
 	assert.deepEqual(run.writers, []);
 	assert.match((await run.leave("quit"))[0], /^Afterword saved/);
+	run = await chat({ hours: 0 });
+	let finish!: (value: unknown) => void;
+	run.setReply(() => new Promise((resolve) => { finish = resolve; }));
+	const writing = run.done();
+	for (let i = 0; i < 100 && !finish; i++) await nextTick();
+	await run.command();
+	assert.match((await writing).join("\n"), /not saved \(interrupted\)/, "Turning the lesson off also stops one being written");
 });

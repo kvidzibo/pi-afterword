@@ -251,8 +251,8 @@ type SentRequest = { messages: Parameters<typeof convertToLlm>[0]; recorded: num
 type Diagnostics = { outcome?: string; reason?: string; expired?: Expired };
 const diagnostics = (entry: SessionEntry) => entry.type === "custom" && entry.customType === "pi-afterword" ? entry.data as Diagnostics | undefined : undefined;
 
-/** When the chat's prompt cache was last used, and what Afterword has decided since. Mirrors predictMiss in pi-cache-guard. */
-function lastUse(branch: SessionEntry[]): { used?: number; decision?: Diagnostics } {
+/** When the chat's prompt cache was last used, and the last lesson skipped since. Mirrors predictMiss in pi-cache-guard. */
+function lastUse(branch: SessionEntry[]): { used?: number; skipped?: Diagnostics } {
 	for (let index = branch.length - 1; index >= 0; index--) {
 		const entry = branch[index];
 		// A failed request may never have reached the cache.
@@ -261,7 +261,7 @@ function lastUse(branch: SessionEntry[]): { used?: number; decision?: Diagnostic
 		// Pi can record a refresh before the response that was still streaming.
 		const used = branch.reduce((latest, other) => other.type === "usage" && other.kind === "cache_warm" && other.provider === message.provider &&
 			(other.model === message.model || other.model === message.responseModel) ? Math.max(latest, Date.parse(other.timestamp) || 0) : latest, message.timestamp);
-		return { used, decision: branch.slice(index + 1).map(diagnostics).findLast((data) => data?.outcome === "skipped" || data?.expired) };
+		return { used, skipped: branch.slice(index + 1).map(diagnostics).findLast((data) => data?.outcome === "skipped") };
 	}
 	return {};
 }
@@ -325,7 +325,7 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	const { history, hash, sessionId, cwd, busy } = state;
 	const { attempts } = generation;
 	if (isOff(ctx)) {
-		if (state.decision?.reason === OFF) return; // Said once per response.
+		if (state.skipped?.reason === OFF) return; // Said once per response.
 		throw new Skipped(OFF);
 	}
 	const saved = await storage(async () => {
@@ -342,32 +342,31 @@ async function record(ctx: ExtensionContext, state: NonNullable<ReturnType<typeo
 	generation.settings = { model: selected ? modelKey(selected.writer) : settings.model, thinking: requested };
 	let thinking = selected?.levels.find((level) => level === requested);
 	if (!selected || !thinking) throw new Failure("lesson model or thinking unavailable");
-	const idle = Date.now() - (state.used ?? Date.now());
-	if (idle > CACHE_LIFETIME_MS && state.model && modelKey(selected.writer) === modelKey(state.model)) {
-		if (busy || !ctx.isIdle()) throw new Failure("agent busy");
-		// One decision per response, unless the setting changed. A failed lesson keeps its answer for the next attempt.
-		const earlier = state.decision?.expired?.setting === saved.expired ? state.decision : undefined;
-		if (earlier?.outcome === "skipped") return;
-		const expired: Expired = generation.expired = { idleMinutes: Math.floor(idle / 60_000), setting: saved.expired };
-		if (saved.expired === SKIP) throw new Skipped("cache expired");
+	if (state.model && modelKey(selected.writer) === modelKey(state.model)) {
 		const { offered, preferred } = cheaperModels(ctx, saved, state.model);
+		// A skip holds until the next response, even if the cache is warmed, unless the setting changed or a cheaper model is usable now.
+		if (state.skipped?.expired?.setting === saved.expired && !(saved.expired === USE_CHEAPER && preferred)) return;
+		const idle = Date.now() - (state.used ?? Date.now());
 		const own = { key: modelKey(state.model), ...selected, thinking };
-		let choice: typeof own | undefined;
-		if (saved.expired === USE_CHEAPER) {
-			choice = preferred;
-			if (!choice) throw new Skipped("cheaper model unavailable");
-		} else {
-			const writers = offered.some(({ key }) => key === own.key) ? offered : [...offered, own];
-			choice = writers.find(({ key }) => key === earlier?.expired?.answer);
-			if (!choice) {
+		let choice: typeof own | undefined = own;
+		if (idle > CACHE_LIFETIME_MS) {
+			if (busy || !ctx.isIdle()) throw new Failure("agent busy");
+			const expired: Expired = generation.expired = { idleMinutes: Math.floor(idle / 60_000), setting: saved.expired };
+			if (saved.expired === SKIP) throw new Skipped("cache expired");
+			if (saved.expired === USE_CHEAPER) {
+				choice = preferred;
+				if (!choice) throw new Skipped("cheaper model unavailable");
+			} else {
+				const writers = offered.some(({ key }) => key === own.key) ? offered : [...offered, own];
 				const tokens = ctx.getContextUsage()?.tokens;
+				const facts = [own.key, ...(tokens ? [`${Math.round(tokens / 1000)}k tokens of context`] : []), `idle for ${formatIdle(idle)}`];
 				const options = ["Skip lesson", ...writers.map((option) => `Send chat to ${option.key} (${option.thinking})${estimate(option.writer, tokens)}`)];
-				const answer = await ask(`Afterword: the prompt cache has expired. Write a lesson anyway?\n${[own.key, ...(tokens ? [`${Math.round(tokens / 1000)}k tokens of context`] : []), `idle for ${formatIdle(idle)}`].join(" · ")}\nEsc or no answer skips the lesson`, options);
+				const answer = await ask(`Afterword: the prompt cache has expired. Write a lesson anyway?\n${facts.join(" · ")}\nEsc or no answer skips the lesson`, options);
 				check();
 				choice = answer === undefined ? undefined : writers[options.indexOf(answer) - 1];
 				expired.answer = choice?.key ?? (answer === undefined ? "none" : "skip");
 				if (!choice) throw new Skipped("cache expired");
-			} else expired.answer = choice.key;
+			}
 		}
 		if (choice !== own) {
 			followChat = false;
@@ -642,6 +641,7 @@ export default function (pi: ExtensionAPI): void {
 			if (args.trim() === "skip") {
 				const off = !isOff(ctx);
 				pi.appendEntry("pi-afterword", { outcome: off ? "off" : "on" });
+				if (off) for (const controller of generating) controller.abort();
 				ctx.ui.notify(off ? "Afterword off for this session. Run /pi-afterword skip again to turn it back on." : "Afterword on for this session.", "info");
 				return;
 			}

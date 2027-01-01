@@ -70,7 +70,7 @@ A lesson skipped for an expired cache or with `/pi-afterword skip` says
 already-saved conversations show nothing.
 
 `/pi-afterword skip` turns the lesson off for the current session, also after reloading
-or resuming it. Run it again to turn the lesson back on.
+or resuming it, and stops one being written. Run it again to turn the lesson back on.
 
 The request carries the whole session context, including thinking and images
 (unless Pi blocks images). It repeats the last chat request as other extensions'
@@ -151,8 +151,9 @@ without it) and GPT-6.2 Sol. They use medium thinking, or the first level they s
 **Default cheaper model** comes first in the question. Auto picks the first one from
 the chat's provider, counting Claude Bridge and Anthropic as one.
 
-Chats whose lesson another model writes, such as a fixed one, are never asked about. Each
-response is decided once: Done followed by quit does not ask again.
+Chats whose lesson another model writes, such as a fixed one, are never asked about. A skip
+holds until the chat's next response: Done followed by quit does not ask again. An answer
+covers one lesson; if that fails, the next trigger asks again.
 
 ### Reviewed marker
 
