@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.19.0
+
+- Ask before writing a lesson with the chat's own model when its last response is over 1 hour old. The prompt cache has expired by then, so the lesson costs the full input price: about $0.93 instead of $0.05 for a 116k-token Claude Opus chat. The question offers to skip, to use a cheaper model or to use the chat's own; no answer within 10 seconds skips.
+- Add **Expired cache** (Ask, Skip or Use cheaper model), **Cheaper models** and **Default cheaper model** to `/pi-afterword settings`.
+- Add `/pi-afterword skip` to turn the lesson off, or back on, for the current session.
+- Say why a lesson was skipped.
+
 ## 0.18.5
 
 - Make the `/pi-afterword` list respond instantly. Before, every screen update wrapped every saved note again, so with about 3,250 notes an arrow key took 0.2–0.3 seconds, and other screen activity kept a CPU core busy.

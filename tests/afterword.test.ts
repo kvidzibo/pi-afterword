@@ -1132,13 +1132,23 @@ test("settings default to Sol for Codex chats and the chat's own model otherwise
 		assert.equal(query("SELECT * FROM afterwords ORDER BY id DESC")[0].thinking_level, "off");
 
 		ctx.model = plain;
-		await edit(down, down, enter);
+		await edit("\x1b[A", enter);
 		view = await edit();
 		assert.match(view, /Model\s+Auto \(test\/plain\)/);
 		assert.match(view, /Thinking\s+Auto \(off\)/);
 		second.appendMessage({ role: "user", content: "After reset", timestamp: Date.now() });
 		await quit();
 		assert.deepEqual(writers.at(-1), [plain, undefined]);
+
+		view = await edit(down, down, enter, enter, down, enter, ..."plain", " ", enter, esc, down, enter, ..."plain", enter);
+		assert.match(view, /Expired cache\s+Use cheaper model/);
+		assert.match(view, /Cheaper models\s+claude-bridge\/claude-sonnet-5-6, openai-codex\/gpt-6\.2-sol, test\/plain/);
+		assert.match(view, /Default cheaper model\s+test\/plain/);
+		view = await edit(down, down, down, enter, ..."plain", enter, esc);
+		assert.match(screens.at(-2)!, /\[ \] test\/plain\s+off/);
+		assert.match(view, /Default cheaper model\s+Auto/, "Turning the default off restores Auto");
+		await edit("\x1b[A", enter);
+		assert.match(await edit(), /Expired cache\s+Ask[\s\S]*Cheaper models\s+claude-bridge\/claude-sonnet-5-6, openai-codex\/gpt-6\.2-sol\n/);
 
 		ctx.model = other;
 		chatThinking = "high";
@@ -1175,7 +1185,7 @@ test("settings default to Sol for Codex chats and the chat's own model otherwise
 		assert.equal(writers.length, count, "Current never falls back to Sol when there is no chat model");
 		await edit(enter, ..."writer", enter, down, enter, esc);
 		assert.match(screens.at(-2)!, /Lesson thinking/, "Choosing a fixed model re-enables thinking selection");
-		await edit(down, down, enter);
+		await edit("\x1b[A", enter);
 		ctx.model = claude;
 		chatThinking = "high";
 		assert.match(await edit(), /Model\s+Auto \(claude-bridge\/claude-opus-5-6\)[\s\S]*Thinking\s+Auto \(high\)/);
@@ -1251,4 +1261,194 @@ test("settings default to Sol for Codex chats and the chat's own model otherwise
 		else process.env.XDG_STATE_HOME = previousState;
 		rmSync(temp, { recursive: true, force: true });
 	}
+});
+
+test("a lesson from an expired cache asks, skips or uses a cheaper model", async (t) => {
+	const temp = mkdtempSync("/tmp/pi-afterword-expired-");
+	const saved = { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
+	process.env.XDG_STATE_HOME = join(temp, "state");
+	const { isRaw } = process.stdin;
+	t.after(() => {
+		for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+		process.stdin.isRaw = isRaw;
+		process.stdin.pause();
+		rmSync(temp, { recursive: true, force: true });
+	});
+	const shown: string[] = [];
+	t.mock.method(console, "log", (message: string) => shown.push(message));
+	t.mock.method(console, "error", (message: string) => shown.push(message));
+	const cost = (input: number) => ({ input, output: 5 * input, cacheRead: input / 20, cacheWrite: 1.25 * input });
+	const claude = (id: string, input: number) => ({ provider: "claude-bridge", id, api: "claude-bridge", reasoning: true, cost: cost(input) });
+	const opus = claude("claude-opus-5-6", 4), sonnet = claude("claude-sonnet-5-6", 2);
+	const codex = { ...sol, cost: cost(2) };
+	const SONNET = "Send chat to claude-bridge/claude-sonnet-5-6 (medium) · about $0.46";
+	const SOL = "Send chat to openai-codex/gpt-6.2-sol (medium) · about $0.23";
+	const OPUS = "Send chat to claude-bridge/claude-opus-5-6 (high) · about $0.93";
+	const skipped = "Afterword skipped: cache expired";
+	let count = 0;
+	const chat = async ({ model = opus as any, hours = 3.2, warmed = false, settings = {}, available = [opus, sonnet, codex] as any[], answer = async (_options: string[], _signal: AbortSignal): Promise<string | undefined> => undefined } = {}) => {
+		const folder = join(temp, String(count++));
+		process.env.PI_CODING_AGENT_DIR = folder;
+		const store = (values: Record<string, string>) => {
+			choose(folder, values.lesson_model ?? "Auto", values.lesson_thinking ?? "Auto");
+			const db = new DatabaseSync(join(folder, "afterword", "afterword.db"));
+			try { for (const [key, value] of Object.entries(values)) db.prepare("INSERT OR REPLACE INTO settings VALUES (?, ?)").run(key, value); } finally { db.close(); }
+		};
+		store(settings);
+		const session = SessionManager.inMemory(folder);
+		const respond = (timestamp = Date.now(), turns = 1) => {
+			for (let i = 0; i < turns; i++) session.appendMessage({ role: "assistant", provider: model.provider, model: model.id, content: [{ type: "text", text: `Step ${i}` }], timestamp, stopReason: "stop" });
+		};
+		respond(Date.now() - hours * 3_600_000, 10);
+		const handlers = new Map<string, Function>();
+		let complete!: Function, command: any;
+		const writers: string[] = [], questions: { title: string; options: string[] }[] = [];
+		let reply = async (): Promise<any> => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "A lesson." }], usage: { input: 116_000, cacheRead: 0, cacheWrite: 0, cost: { total: 0.1 } } });
+		const sessionManager = warmed ? new Proxy(session, { get: (target, key) => key === "getBranch"
+			? () => [...target.getBranch(), { type: "usage", kind: "cache_warm", provider: model.provider, model: model.id, timestamp: new Date(Date.now() - 60_000).toISOString() }]
+			: typeof target[key] === "function" ? target[key].bind(target) : target[key] }) : session;
+		const ctx: any = {
+			mode: "tui", model, cwd: folder, sessionManager, isIdle: () => true, getContextUsage: () => ({ tokens: 116_000 }),
+			ui: {
+				notify: (message: string) => shown.push(message),
+				select: async (title: string, options: string[], { timeout, signal }: any) => {
+					assert.equal(timeout, 10_000);
+					questions.push({ title, options });
+					return answer(options, signal);
+				},
+			},
+			modelRegistry: {
+				find: (provider: string, id: string) => available.find((item) => item.provider === provider && item.id === id), hasConfiguredAuth: () => true,
+				streamSimple: (writer: any, _context: unknown, { reasoning }: any) => { writers.push(`${writer.id} ${reasoning}`); return { result: () => reply() }; },
+			},
+		};
+		afterword({
+			registerCommand: (_name: string, definition: any) => { command = definition; },
+			on: (event: string, handler: Function) => handlers.set(event, handler),
+			events: { on: (_event: string, handler: Function) => { complete = handler; return () => {}; } },
+			getSettings: () => ({}), getThinkingLevel: () => "high",
+			appendEntry: (type: string, data: unknown) => session.appendCustomEntry(type, data),
+		});
+		await handlers.get("session_start")!({ reason: "resume" }, ctx);
+		shown.length = 0;
+		const take = () => shown.splice(0).filter((message) => !message.startsWith("Generating"));
+		return {
+			writers, questions, respond, store, take, command: () => command.handler("skip", ctx), setReply: (next: typeof reply) => { const before = reply; reply = next; return before; },
+			log: () => session.getEntries().at(-1).data,
+			done: async () => {
+				let work!: Promise<unknown>;
+				complete({ taskId: 1, signal: new AbortController().signal, waitUntil: (promise: Promise<unknown>) => { work = promise; } });
+				await work;
+				return take();
+			},
+			leave: async (reason: string, raw = false) => {
+				process.stdin.isRaw = raw;
+				await handlers.get("session_shutdown")!({ reason }, ctx);
+				process.stdin.isRaw = false;
+				const messages = take();
+				await handlers.get("session_start")!({ reason: "resume" }, ctx);
+				return messages;
+			},
+		};
+	};
+	/** Quitting asks in the plain terminal: type into it. */
+	const inTerminal = async (work: () => Promise<string[]>, ...keys: string[]) => {
+		const stdout = Object.getOwnPropertyDescriptor(process, "stdout")!;
+		let screen = "";
+		Object.defineProperty(process, "stdout", { configurable: true, value: Object.assign(Object.create(process.stdout), { columns: 120, rows: 40, write: (chunk: string) => { screen += chunk; return true; } }) });
+		try {
+			const messages = work();
+			for (let i = 0; i < 200 && !screen.includes("Skip lesson"); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+			for (const key of keys) process.stdin.emit("data", key);
+			return { messages: await messages, screen: stripVTControlCharacters(screen) };
+		} finally { Object.defineProperty(process, "stdout", stdout); }
+	};
+
+	// Ask, the default.
+	let run = await chat();
+	assert.deepEqual(await run.done(), [skipped]);
+	assert.deepEqual(run.questions, [{ title: "Afterword: the prompt cache has expired. Write a lesson anyway?\nclaude-bridge/claude-opus-5-6 · 116k tokens of context · idle for 3h 12m\nEsc or no answer skips the lesson", options: ["Skip lesson", SONNET, SOL, OPUS] }]);
+	assert.partialDeepStrictEqual(run.log(), { outcome: "skipped", reason: "cache expired", expired: { idleMinutes: 192, setting: "Ask", answer: "none" } });
+	assert.deepEqual(await run.leave("quit"), [], "Nothing new in the chat: no second question or message");
+	assert.deepEqual(run.writers, []);
+	run.respond(Date.now() - 2 * 3_600_000);
+	assert.deepEqual(await run.done(), [skipped], "A new response allows another question");
+	assert.equal(run.questions.length, 2);
+
+	run = await chat({ answer: async (options) => options[1] });
+	const reply = run.setReply(async () => { throw new Error("offline"); });
+	assert.match((await run.done())[0], /not saved \(model error\)/);
+	run.setReply(reply);
+	assert.deepEqual(await run.leave("quit"), ["Afterword saved (cost $0.1000):\nA lesson."], "A failed lesson keeps its answer");
+	assert.deepEqual([run.writers, run.questions.length], [["claude-sonnet-5-6 medium", "claude-sonnet-5-6 medium"], 1]);
+
+	run = await chat({ answer: async (options) => options.at(-1) });
+	assert.deepEqual(await run.leave("new"), [], "/new reports in the next session");
+	assert.deepEqual(run.writers, ["claude-opus-5-6 high"]);
+	assert.equal(run.log().expired.answer, "claude-bridge/claude-opus-5-6");
+
+	// The terminal question on quit.
+	run = await chat();
+	let quit = await inTerminal(() => run.leave("quit"), "\r");
+	assert.match(quit.screen, /→ Skip lesson[\s\S]*Send chat to claude-bridge\/claude-sonnet-5-6/);
+	assert.deepEqual([quit.messages, run.writers, run.log().expired.answer], [[skipped], [], "skip"]);
+	quit = await inTerminal((run = await chat()).leave.bind(null, "quit"), "j", "j", "\r");
+	assert.deepEqual([quit.messages, run.writers], [["Afterword saved (cost $0.1000):\nA lesson."], ["gpt-6.2-sol medium"]]);
+	run = await chat();
+	assert.deepEqual([await run.leave("quit", true), run.questions, run.writers, run.log().outcome], [[], [], [], "skipped"], "A closed terminal cannot ask");
+
+	// Shutting down closes Done's question; the skip is only logged.
+	let opened!: () => void;
+	const open = new Promise<void>((resolve) => { opened = resolve; });
+	run = await chat({ answer: (_options, signal) => new Promise((resolve) => { signal.addEventListener("abort", () => resolve(undefined)); opened(); }) });
+	const pending = run.done();
+	await open;
+	assert.deepEqual(await run.leave("quit", true), []);
+	await pending;
+	assert.deepEqual([run.writers, run.log().outcome], [[], "skipped"]);
+
+	// Warm chats and other writers are unaffected.
+	for (const options of [{ hours: 0.9 }, { warmed: true }]) {
+		run = await chat(options);
+		assert.match((await run.done())[0], /^Afterword saved[\s\S]*Cache miss/);
+		run = await chat(options);
+		assert.match((await run.leave("quit"))[0], /^Afterword saved/);
+		assert.deepEqual([run.writers, run.questions], [["claude-opus-5-6 high"], []]);
+	}
+	run = await chat({ settings: { lesson_model: "openai-codex/gpt-6.2-sol", lesson_thinking: "medium" } });
+	assert.match((await run.done())[0], /^Afterword saved/);
+	assert.deepEqual([run.writers, run.questions], [["gpt-6.2-sol medium"], []], "A fixed lesson model still writes one");
+
+	// Skip and Use cheaper model never ask.
+	run = await chat({ settings: { expired_cache: "Skip" } });
+	assert.deepEqual([await run.done(), await run.leave("quit")], [[skipped], []]);
+	run.store({ expired_cache: "Use cheaper model" });
+	assert.match((await run.leave("quit"))[0], /^Afterword saved/, "Changing the setting reconsiders the chat");
+	assert.deepEqual([run.writers, run.questions], [["claude-sonnet-5-6 medium"], []]);
+	const cheaper = { expired_cache: "Use cheaper model" };
+	for (const [options, writer] of [
+		[{ model: codex }, "gpt-6.2-sol medium"],
+		[{ settings: { ...cheaper, default_cheaper_model: "openai-codex/gpt-6.2-sol" } }, "gpt-6.2-sol medium"],
+		[{ available: [opus, codex] }, undefined],
+		[{ settings: { ...cheaper, cheaper_models: "[]" } }, undefined],
+	] as [any, string | undefined][]) {
+		run = await chat({ settings: cheaper, ...options });
+		const [message] = await run.done();
+		if (writer) assert.match(message, /^Afterword saved \(cost \$0\.1000\):\nA lesson\.$/, "An expected miss is not reported");
+		else assert.equal(message, "Afterword skipped: cheaper model unavailable");
+		assert.deepEqual(run.writers, writer ? [writer] : []);
+	}
+	run = await chat({ model: codex, available: [sonnet, codex] });
+	await run.done();
+	assert.deepEqual(run.questions[0].options, ["Skip lesson", SOL, SONNET], "The chat's provider comes first, and its own model is listed once");
+
+	// The manual skip, even for a warm chat.
+	run = await chat({ hours: 0 });
+	await run.command();
+	assert.deepEqual(run.take(), ["Afterword off for this session. Run /pi-afterword skip again to turn it back on."]);
+	assert.deepEqual([await run.done(), await run.leave("quit")], [["Afterword skipped: off for this session"], []]);
+	await run.command();
+	assert.deepEqual(run.take(), ["Afterword on for this session."]);
+	assert.deepEqual(run.writers, []);
+	assert.match((await run.leave("quit"))[0], /^Afterword saved/);
 });
